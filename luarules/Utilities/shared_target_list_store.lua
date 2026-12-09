@@ -111,6 +111,64 @@ function Store:getOrCreateSharedTargetList(entries, teamID, allyTeam)
 	return list
 end
 
+---Returns the list holding `source`'s entries followed by `newEntries`.
+---
+---A list with that value is reused when one exists. Otherwise a list with a
+---single owner grows in place, which keeps a unit that receives its targets one
+---command at a time from copying and hashing its whole list for every target.
+---A list with several owners is copied once, for the owner that is leaving it.
+---@param source SharedTargetList Must be indexed by content, i.e. have a key.
+---@param newEntries UnitTargetEntry[] Entries not yet present in `source`.
+---@param exclusive boolean The caller is the only owner of `source`.
+---@return SharedTargetList list
+---@return boolean grown `source` itself was extended.
+function Store:getSharedTargetListWith(source, newEntries, exclusive)
+	local keyParts = { source.key }
+	for index = 1, #newEntries do
+		keyParts[#keyParts + 1] = targetEntryKey(newEntries[index])
+		keyParts[#keyParts + 1] = ";"
+	end
+	local key = table.concat(keyParts)
+	local list = self.sharedListsByKey[key]
+	if list then
+		return list, false
+	end
+
+	local count = #source.entries
+	if exclusive then
+		-- Cached removal results alias entry tables, so they cannot outlive the edit.
+		self:makeTargetListPrivate(source)
+		for index = 1, #newEntries do
+			local entry = newEntries[index]
+			source.entries[count + index] = entry
+			if type(entry.target) == "number" then
+				source.lookup[entry.target] = count + index
+			end
+		end
+		source.key = key
+		self.sharedListsByKey[key] = source
+		return source, true
+	end
+
+	local entries, lookup = {}, {}
+	for index = 1, count do
+		entries[index] = source.entries[index]
+	end
+	for target, index in pairs(source.lookup) do
+		lookup[target] = index
+	end
+	for index = 1, #newEntries do
+		local entry = newEntries[index]
+		entries[count + index] = entry
+		if type(entry.target) == "number" then
+			lookup[entry.target] = count + index
+		end
+	end
+	list = self:createTargetList(entries, source.teamID, source.allyTeam, key, lookup)
+	self.sharedListsByKey[key] = list
+	return list, false
+end
+
 ---Shares the result of removing an entry, without copying and hashing it per owner.
 ---Only the value is cached: released lists get fresh validation/transport state.
 ---Retained targets keep the source expiry deadlines; removals do not renew them.

@@ -10,6 +10,9 @@ local function loadTargetGadget(unitTeams, areaTargets, allied)
 	local canTarget = function(_targetID)
 		return true
 	end
+	local allowTarget = function(_unitID, _targetID)
+		return true
+	end
 	local env = {
 		gadget = {},
 		GG = { Crashing = crashingTargets },
@@ -92,8 +95,8 @@ local function loadTargetGadget(unitTeams, areaTargets, allied)
 			GetUnitWeaponHaveFreeLineOfFire = function()
 				return true
 			end,
-			GetUnitWeaponTestTarget = function()
-				return true
+			GetUnitWeaponTestTarget = function(unitID, _, targetID)
+				return allowTarget(unitID, targetID)
 			end,
 			GetUnitCurrentCommand = function(_, index)
 				if currentCommand and (not index or index == 1) then
@@ -156,6 +159,9 @@ local function loadTargetGadget(unitTeams, areaTargets, allied)
 		losStates = losStates,
 		canTarget = function(fn)
 			canTarget = fn
+		end,
+		allowTarget = function(fn)
+			allowTarget = fn
 		end,
 		update = function(frame)
 			for i = #checks, 1, -1 do
@@ -770,5 +776,103 @@ describe("Set Target review regressions", function()
 		allied = false
 		g.env.GG.ClearTargetListsForAllianceChange(1, 2)
 		assert.equal(20, g.env.GG.GetUnitTargetList(1)[1].target)
+	end)
+
+	it("asks every unit which explicit targets its weapons accept", function()
+		-- Units 1 to 3 share a team and a unit type; unit 2 stands in for a submerged one.
+		local g = loadTargetGadget({ [2] = 1, [3] = 1 })
+		g.allowTarget(function(unitID, targetID)
+			return unitID ~= 2 or targetID == 30
+		end)
+		for unitID = 1, 3 do
+			g.env.gadget:AllowCommand(unitID, 1, 1, g.env.GameCMD.UNIT_SET_TARGETS, { 10, 20, 30 }, { coded = 0 }, 1, 1)
+		end
+		assert.equal(3, #g.env.GG.GetUnitTargetList(1))
+		assert.equal(1, #g.env.GG.GetUnitTargetList(2))
+		assert.equal(30, g.env.GG.GetUnitTargetList(2)[1].target)
+		assert.equal(g.env.GG.GetUnitTargetListID(1), g.env.GG.GetUnitTargetListID(3))
+		assert.is_not.equal(g.env.GG.GetUnitTargetListID(1), g.env.GG.GetUnitTargetListID(2))
+	end)
+
+	it("asks every unit which area targets its weapons accept", function()
+		local g = loadTargetGadget({ [2] = 1 }, { 10, 20, 30 })
+		g.allowTarget(function(unitID, targetID)
+			return unitID ~= 2 or targetID == 30
+		end)
+		for unitID = 1, 2 do
+			g.env.gadget:AllowCommand(
+				unitID,
+				1,
+				1,
+				g.env.GameCMD.UNIT_SET_TARGET,
+				{ 100, 0, 100, 100 },
+				{ coded = 0 },
+				1,
+				1
+			)
+		end
+		assert.equal(3, #g.env.GG.GetUnitTargetList(1))
+		assert.equal(1, #g.env.GG.GetUnitTargetList(2))
+	end)
+
+	it("leaves a unit without a list when it accepts none of the explicit targets", function()
+		local g = loadTargetGadget({ [2] = 1 })
+		g.allowTarget(function(unitID)
+			return unitID ~= 2
+		end)
+		for unitID = 1, 2 do
+			g.env.gadget:AllowCommand(unitID, 1, 1, g.env.GameCMD.UNIT_SET_TARGETS, { 10, 20 }, { coded = 0 }, 1, 1)
+		end
+		assert.equal(2, #g.env.GG.GetUnitTargetList(1))
+		assert.is_nil(g.env.GG.GetUnitTargetList(2))
+	end)
+
+	it("extends a list with a single owner instead of replacing it", function()
+		local g = loadTargetGadget()
+		g.set(10)
+		g.update(1)
+		local listID = g.env.GG.GetUnitTargetListID(1)
+		for i = #g.events, 1, -1 do
+			g.events[i] = nil
+		end
+		for targetID = 11, 40 do
+			g.set(targetID, true)
+		end
+		assert.equal(listID, g.env.GG.GetUnitTargetListID(1))
+		assert.equal(31, #g.env.GG.GetUnitTargetList(1))
+		g.update(2)
+		-- Unsynced learns about the new entries of the list it already knows.
+		local sent = {}
+		for _, event in ipairs(g.events) do
+			if event[1] == "targetListShared" and event[2] == listID and event[6] then
+				sent[event[3]] = event[6]
+			end
+		end
+		assert.is_nil(sent[1])
+		for index = 2, 31 do
+			assert.equal(9 + index, sent[index])
+		end
+	end)
+
+	it("does not change the list of other owners when one of them appends", function()
+		local g = loadTargetGadget({ [2] = 1 })
+		for unitID = 1, 2 do
+			g.env.gadget:AllowCommand(unitID, 1, 1, g.env.GameCMD.UNIT_SET_TARGETS, { 10, 20 }, { coded = 0 }, 1, 1)
+		end
+		g.set(30, true)
+		assert.equal(3, #g.env.GG.GetUnitTargetList(1))
+		assert.equal(2, #g.env.GG.GetUnitTargetList(2))
+		-- A later unit given the original targets in the same frame still gets two of them.
+		g.env.gadget:AllowCommand(2, 1, 1, g.env.GameCMD.UNIT_SET_TARGETS, { 10, 20 }, { coded = 0 }, 1, 1)
+		assert.equal(2, #g.env.GG.GetUnitTargetList(2))
+	end)
+
+	it("does not hand out an extended list to later units of the same order", function()
+		local g = loadTargetGadget({ [2] = 1 })
+		g.env.gadget:AllowCommand(1, 1, 1, g.env.GameCMD.UNIT_SET_TARGETS, { 10, 20 }, { coded = 0 }, 1, 1)
+		g.set(30, true)
+		g.env.gadget:AllowCommand(2, 1, 1, g.env.GameCMD.UNIT_SET_TARGETS, { 10, 20 }, { coded = 0 }, 1, 1)
+		assert.equal(3, #g.env.GG.GetUnitTargetList(1))
+		assert.equal(2, #g.env.GG.GetUnitTargetList(2))
 	end)
 end)

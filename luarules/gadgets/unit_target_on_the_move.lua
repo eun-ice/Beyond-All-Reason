@@ -664,6 +664,10 @@ if gadgetHandler:IsSyncedCode() then
 		pendingTargetPauses[unitID] = false
 	end
 
+	-- Explicit lists built this frame, declared here because appends invalidate them.
+	---@type table<string, any>
+	local explicitTargetListCache = {}
+
 	local function assignAppendedTargetList(unitData, list)
 		local previous = unitData.targetList
 		if previous and previous ~= list then
@@ -716,6 +720,43 @@ if gadgetHandler:IsSyncedCode() then
 		if providedSharedList and #providedSharedList.entries > targetLimit then
 			providedSharedList = nil
 		end
+		local sharedList, firstNewIndex
+		local previousList = append and not prepend and data.targetList
+		if previousList and previousList.key then
+			-- Appending is the common way old widgets build a list, one target per
+			-- command, so it must not rebuild the list it extends.
+			local incoming = targetList.sharedList and targetList.sharedList.entries or targetList
+			local lookup = previousList.lookup
+			local newEntries, added = {}, {}
+			local room = targetLimit - #previousList.entries
+			for i = 1, #incoming do
+				if #newEntries >= room then
+					break
+				end
+				local targetData = incoming[i]
+				local target = targetData.target
+				local isUnit = type(target) == "number"
+				if not (isUnit and (lookup[target] or added[target])) and checkTarget(teamID, target) then
+					newEntries[#newEntries + 1] = targetData
+					if isUnit then
+						added[target] = true
+					end
+				end
+			end
+			sharedList = previousList
+			if newEntries[1] then
+				local grown
+				sharedList, grown =
+					targetListStore:getSharedTargetListWith(previousList, newEntries, previousList.refCount == 1)
+				if grown then
+					-- Lists cached for this frame may be the one that just changed.
+					explicitTargetListCache = {}
+					firstNewIndex = #sharedList.entries - #newEntries + 1
+				end
+			end
+			entries = sharedList.entries
+			providedSharedList = sharedList
+		end
 		if
 			providedSharedList
 			and (providedSharedList.teamID ~= data.teamID or providedSharedList.allyTeam ~= data.allyTeam)
@@ -726,7 +767,7 @@ if gadgetHandler:IsSyncedCode() then
 		local incomingEntries = targetList.sharedList and targetList.sharedList.entries or targetList
 
 		local seenTargets = {}
-		if append and data.currentTargets then
+		if append and data.currentTargets and not providedSharedList then
 			for target, index in pairs(data.currentTargets) do
 				seenTargets[target] = index
 			end
@@ -739,7 +780,7 @@ if gadgetHandler:IsSyncedCode() then
 			end
 		end
 		local targetCount = #entries
-		if not providedSharedList or append then
+		if not providedSharedList then
 			for i = 1, #incomingEntries do
 				if targetCount >= targetLimit then
 					break
@@ -781,7 +822,7 @@ if gadgetHandler:IsSyncedCode() then
 			return
 		end
 
-		local sharedList = providedSharedList
+		sharedList = providedSharedList
 			or targetListStore:getOrCreateSharedTargetList(entries, data.teamID, data.allyTeam)
 		if not append and not prepend then
 			targetList.sharedList = sharedList
@@ -804,7 +845,7 @@ if gadgetHandler:IsSyncedCode() then
 		elseif not data.activeTarget and testTarget(unitID, data.teamID, data.weapons, entries[1].target) then
 			setTargetActive(unitID, data, 1)
 		end
-		queueTargetsToUnsynced(unitID)
+		queueTargetsToUnsynced(unitID, firstNewIndex)
 		pendingTargetPauses[unitID] = pausedTargets[unitID] ~= nil
 	end
 
@@ -982,8 +1023,6 @@ if gadgetHandler:IsSyncedCode() then
 	-- Command Tracking
 
 	local teamQueryCaches = {}
-	---@type table<string, any>
-	local explicitTargetListCache = {}
 	local ENEMY_UNITS = -4 -- From UnitAllegiance enum. Includes Gaia and ceasefired targets.
 
 	local function allowTargetUnit(unitID, weaponList, targetID)
@@ -1012,61 +1051,96 @@ if gadgetHandler:IsSyncedCode() then
 		return false
 	end
 
+	-- Indices of the targets one unit accepts, reused for every unit asked.
+	local acceptedTargetIndices = {}
+
 	local function getExplicitTargetList(unitID, unitDefID, unitTeam, targetIDs, ignoreStop, userTarget)
 		local cacheKey = table.concat({ unitTeam, unitDefID, ignoreStop and 1 or 0, userTarget and 1 or 0 }, ":")
 		local cached = explicitTargetListCache[cacheKey]
 		if cached and #cached.targetIDs == #targetIDs then
-			local matches = true
 			for index = 1, #targetIDs do
 				if cached.targetIDs[index] ~= targetIDs[index] then
-					matches = false
+					cached = nil
 					break
 				end
 			end
-			if matches then
-				return cached.targetList
-			end
+		else
+			cached = nil
 		end
 
+		if not cached then
+			-- These checks give the same answer for every unit of the team.
+			local candidates = {}
+			local seen = {}
+			local targetIDCopy = {}
+			for index = 1, #targetIDs do
+				local targetID = targetIDs[index]
+				targetIDCopy[index] = targetID
+				if
+					not seen[targetID]
+					and spValidUnitID(targetID)
+					and not spAreTeamsAllied(unitTeam, spGetUnitTeam(targetID))
+				then
+					seen[targetID] = true
+					candidates[#candidates + 1] = index
+				end
+			end
+			cached = { targetIDs = targetIDCopy, candidates = candidates, variants = {} }
+			---@diagnostic disable-next-line: inject-field -- Dynamic string-keyed cache.
+			explicitTargetListCache[cacheKey] = cached
+		end
+
+		-- Whether a weapon may target a unit also depends on its owner, e.g. on the
+		-- owner being underwater, so each unit is asked. Units that agree share a list.
 		local weaponList = unitWeapons[unitDefID]
-		local entries = {}
-		local seen = {}
-		for index = 1, #targetIDs do
-			if #entries >= targetListLengthMax then
+		local candidates = cached.candidates
+		local accepted = acceptedTargetIndices
+		local count = 0
+		for i = 1, #candidates do
+			if count >= targetListLengthMax then
 				break
 			end
-			local targetID = targetIDs[index]
-			if
-				not seen[targetID]
-				and spValidUnitID(targetID)
-				and not spAreTeamsAllied(unitTeam, spGetUnitTeam(targetID))
-				and allowTargetUnit(unitID, weaponList, targetID)
-			then
-				seen[targetID] = true
-				entries[#entries + 1] = {
-					alwaysSeen = unitAlwaysSeen[spGetUnitDefID(targetID)],
-					ignoreStop = ignoreStop,
-					userTarget = userTarget,
-					target = targetID,
-				}
+			local index = candidates[i]
+			if allowTargetUnit(unitID, weaponList, targetIDs[index]) then
+				count = count + 1
+				accepted[count] = index
 			end
 		end
-		if not entries[1] then
+		if count == 0 then
 			return
 		end
 
-		local targetIDCopy = {}
-		for index = 1, #targetIDs do
-			targetIDCopy[index] = targetIDs[index]
+		for _, variant in ipairs(cached.variants) do
+			local indices = variant.indices
+			if #indices == count then
+				local matches = true
+				for i = 1, count do
+					if indices[i] ~= accepted[i] then
+						matches = false
+						break
+					end
+				end
+				if matches then
+					return variant.targetList
+				end
+			end
+		end
+
+		local entries, indices = {}, {}
+		for i = 1, count do
+			local targetID = targetIDs[accepted[i]]
+			indices[i] = accepted[i]
+			entries[i] = {
+				alwaysSeen = unitAlwaysSeen[spGetUnitDefID(targetID)],
+				ignoreStop = ignoreStop,
+				userTarget = userTarget,
+				target = targetID,
+			}
 		end
 		local targetList = {
 			sharedList = targetListStore:getOrCreateSharedTargetList(entries, unitTeam, spGetUnitAllyTeam(unitID)),
 		}
-		---@diagnostic disable-next-line: inject-field -- Dynamic string-keyed cache.
-		explicitTargetListCache[cacheKey] = {
-			targetIDs = targetIDCopy,
-			targetList = targetList,
-		}
+		cached.variants[#cached.variants + 1] = { indices = indices, targetList = targetList }
 		return targetList
 	end
 
