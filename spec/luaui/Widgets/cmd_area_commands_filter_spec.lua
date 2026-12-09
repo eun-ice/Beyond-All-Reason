@@ -11,6 +11,10 @@ describe("Area Command Filter drag origin", function()
 	---@type { units: integer[], command: integer, options: string[] }[]
 	local orderDetails
 	local traceType, traceID, activeCommand, held
+	---@type integer[]
+	local selectedUnits
+	---@type integer[]
+	local areaUnits
 	local function notify(options, params, command)
 		return widget:CommandNotify(command or 20, params or { 100, 0, 100, 200 }, options or { alt = true })
 	end
@@ -18,8 +22,9 @@ describe("Area Command Filter drag origin", function()
 	before_each(function()
 		orders, orderDetails, held = {}, {}, true
 		traceType, traceID, activeCommand = "unit", 101, 20
+		selectedUnits, areaUnits = { 1, 2 }, { 101, 102, 103 }
 		widget = {}
-		local defs = { [1] = 3, [2] = 3, [101] = 1, [102] = 1, [103] = 2 }
+		local defs = { [1] = 3, [2] = 3, [101] = 1, [102] = 1, [103] = 2, [900] = 4 }
 		env = setmetatable({
 			widget = widget,
 			table = setmetatable({
@@ -56,6 +61,7 @@ describe("Area Command Filter drag origin", function()
 					customParams = {},
 					weapons = { { weaponDef = 1, slavedTo = 0 } },
 				},
+				[4] = { customParams = { objectify = true }, weapons = {} },
 			},
 			WeaponDefs = { [1] = { type = "Cannon", range = 100 } },
 			UnitDefNames = {
@@ -97,13 +103,16 @@ describe("Area Command Filter drag origin", function()
 					return 10, 20
 				end,
 				GetSelectedUnits = function()
-					return { 1, 2 }
+					return selectedUnits
 				end,
 				GetUnitsInCylinder = function()
-					return { 101, 102, 103 }
+					return areaUnits
 				end,
 				GetUnitDefID = function(id)
-					return defs[id]
+					return defs[id] or (id > 1000 and 1 or 3)
+				end,
+				GetUnitNeutral = function(id)
+					return id == 900
 				end,
 				GetUnitAllyTeam = function()
 					return 1
@@ -212,6 +221,63 @@ describe("Area Command Filter drag origin", function()
 		widget:MousePress(10, 20, 1)
 		assert.is_true(notify({}))
 		assert.same({ 101, 102, 103 }, orders)
+	end)
+
+	for _, command in ipairs({ 20, 34923, 34924 }) do
+		it("keeps neutral walls out of unmodified and filtered areas for command " .. command, function()
+			areaUnits = { 101, 102, 900 }
+			activeCommand = command
+			assert.is_true(notify({}, nil, command))
+			assert.same({ 101, 102 }, orders)
+			orders = {}
+			widget:MousePress(10, 20, 1)
+			assert.is_true(notify({ ctrl = true, shift = true, meta = true }, nil, command))
+			table.sort(orders)
+			assert.same({ 101, 102 }, orders)
+		end)
+	end
+
+	it("still targets walls when the area holds nothing else", function()
+		areaUnits = { 900 }
+		assert.is_true(notify({}, nil, 34923))
+		assert.same({ 900 }, orders)
+	end)
+
+	describe("above the command limit", function()
+		before_each(function()
+			selectedUnits, areaUnits = {}, {}
+			for index = 1, 50 do
+				selectedUnits[index] = index
+			end
+			for index = 1, 41 do
+				areaUnits[index] = 1000 + index
+			end
+			traceID = 1001
+		end)
+
+		it("leaves an unmodified area Attack to the limiter's split", function()
+			assert.is_false(notify({}))
+			assert.same({}, orders)
+		end)
+
+		it("keeps the capped per-target orders for a filtered Attack", function()
+			widget:MousePress(10, 20, 1)
+			assert.is_true(notify({ alt = true }))
+			assert.equals(41, #orderDetails)
+			for _, order in ipairs(orderDetails) do
+				assert.equals(20, order.command)
+				assert.equals(50, #order.units)
+			end
+		end)
+
+		it("still sends one shared Set Target list", function()
+			assert.is_true(notify({}, nil, 34923))
+			assert.equals(1, #orderDetails)
+			for _, order in ipairs(orderDetails) do
+				assert.equals(env.GameCMD.UNIT_SET_TARGETS, order.command)
+			end
+			assert.equals(41, #orders)
+		end)
 	end)
 
 	it("expires a cancelled gesture after release", function()

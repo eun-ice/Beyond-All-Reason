@@ -73,7 +73,6 @@ local function splitRoundRobin(...)
 	return require("modules/split_targets").RoundRobin(...)
 end
 local sendTargetList = VFS.Include("common/luaUtilities/target_list_orders.lua")
-local splitTargets = VFS.Include("common/luaUtilities/split_area_targets.lua")
 
 local myAllyTeamID
 
@@ -412,14 +411,17 @@ local function giveTargetList(listCommandID, selectedUnits, targetIDs, options)
 	return sendTargetList(listCommandID, selectedUnits, targetIDs, options, spGiveOrderToUnitArray)
 end
 
+local function splitTargetsPerUnit(selectedUnits, filteredTargets, splitStrategy)
+	local split = splitStrategy or splitRivers
+	return split(selectedUnits, filteredTargets, spGetUnitPosition, sortClosestToGroup, #selectedUnits)
+end
+
 --- Each unit gets a chunk of the queue
 local function splitOrders(cmdId, selectedUnits, filteredTargets, options, splitStrategy)
 	local selectedUnitsLen = #selectedUnits
 	local maxAllowedTargetsPerUnit = mathMax(mathFloor(commandLimit / selectedUnitsLen), 1)
 
-	local split = splitStrategy or splitRivers
-	local unitTargetsMap =
-		split(selectedUnits, filteredTargets, spGetUnitPosition, sortClosestToGroup, selectedUnitsLen)
+	local unitTargetsMap = splitTargetsPerUnit(selectedUnits, filteredTargets, splitStrategy)
 	for selectedUnitId, targets in pairs(unitTargetsMap) do
 		giveOrders(cmdId, { selectedUnitId }, targets, options, maxAllowedTargetsPerUnit)
 	end
@@ -438,13 +440,20 @@ local function defaultHandler(cmdId, selectedUnits, filteredTargets, options, sp
 	end
 end
 
+--- Batching shrinks the packets, but the engine still queues one Attack per unit and target.
+--- Above the command limit those orders stay with the splitter. Set Target lists are shared, so they have no such product.
+local function exceedsCommandLimit(cmdId, selectedUnits, filteredTargets)
+	return cmdId == CMD.ATTACK and #selectedUnits * #filteredTargets > commandLimit
+end
+
 local function targetListHandler(cmdId, selectedUnits, filteredTargets, options, splitStrategy)
+	if exceedsCommandLimit(cmdId, selectedUnits, filteredTargets) then
+		return defaultHandler(cmdId, selectedUnits, filteredTargets, options, splitStrategy)
+	end
 	local listCommandID = cmdId == CMD.ATTACK and CMD.ATTACK or CMD_UNIT_SET_TARGETS
 	if options.shift and options.meta then
-		local split = splitStrategy or splitTargets
-		local unitTargetsMap = split(selectedUnits, filteredTargets)
+		local unitTargetsMap = splitTargetsPerUnit(selectedUnits, filteredTargets, splitStrategy)
 		for selectedUnitID, targetIDs in pairs(unitTargetsMap) do
-			sortTargetsByDistance({ selectedUnitID }, targetIDs, true)
 			giveTargetList(listCommandID, { selectedUnitID }, targetIDs, options)
 		end
 	else
@@ -570,6 +579,13 @@ local function filterUnits(targetId, cmdX, cmdZ, radius, options, targetAllegian
 	return filteredTargets
 end
 
+--- Attack and Set Target skip neutral walls unless the area holds nothing else.
+local excludesWalls = {
+	[CMD.ATTACK] = true,
+	[GameCMD.UNIT_SET_TARGET] = true,
+	[GameCMD.UNIT_SET_TARGET_NO_GROUND] = true,
+}
+
 local function excludeNeutralWalls(targets)
 	if not targets or not targets[1] then
 		return
@@ -584,15 +600,6 @@ local function excludeNeutralWalls(targets)
 		end
 	end
 	return targetsWithoutNeutralWalls[1] and targetsWithoutNeutralWalls or targets
-end
-
-local function getPlainAttackTargets(cmdX, cmdZ, radius)
-	return excludeNeutralWalls(spGetUnitsInCylinder(cmdX, cmdZ, radius, ENEMY_UNITS))
-end
-
-local function getPlainSetTargetTargets(cmdX, cmdZ, radius)
-	local targets = spGetUnitsInCylinder(cmdX, cmdZ, radius, ENEMY_UNITS)
-	return targets and targets[1] and targets or nil
 end
 
 local function getTechLevel(unitDefName)
@@ -701,16 +708,16 @@ function widget:CommandNotify(cmdId, params, options)
 
 	local cmdX, cmdY, cmdZ, radius = params[1], params[2], params[3], params[4]
 	if not (options.alt or options.ctrl) then
-		local targets
-		if cmdId == CMD.ATTACK then
-			targets = getPlainAttackTargets(cmdX, cmdZ, radius)
-		elseif cmdId == GameCMD.UNIT_SET_TARGET or cmdId == GameCMD.UNIT_SET_TARGET_NO_GROUND then
-			targets = getPlainSetTargetTargets(cmdX, cmdZ, radius)
-		else
+		if not excludesWalls[cmdId] then
 			return false
 		end
+		local targets = excludeNeutralWalls(spGetUnitsInCylinder(cmdX, cmdZ, radius, ENEMY_UNITS))
 		if not targets then
 			-- Preserve ground/empty-area behavior for the original command.
+			return false
+		end
+		if exceedsCommandLimit(cmdId, capableUnits, targets) then
+			-- The area attack limiter splits the original command.
 			return false
 		end
 		currentCommand.handle(cmdId, capableUnits, targets, options, currentCommand.splitStrategy)
@@ -747,7 +754,7 @@ function widget:CommandNotify(cmdId, params, options)
 		return false
 	end
 
-	if cmdId == CMD.ATTACK then
+	if excludesWalls[cmdId] then
 		filteredTargets = excludeNeutralWalls(filteredTargets)
 	end
 	currentCommand.handle(cmdId, capableUnits, filteredTargets, options, currentCommand.splitStrategy)
