@@ -1376,6 +1376,10 @@ if gadgetHandler:IsSyncedCode() then
 		for unitID, unitData in pairsNext, setTargetData do
 			local pendingEmptyList = unitData.pendingEmptyList
 			unitData.pendingEmptyList = nil
+			if unitData.pendingPassive then
+				unitData.pendingPassive = nil
+				setTargetPassive(unitID, unitData)
+			end
 			if pendingEmptyList == unitData.targetList or not unitData.targets[1] then
 				removeUnit(unitID)
 			elseif activeTargets[unitID] then
@@ -1443,6 +1447,7 @@ if gadgetHandler:IsSyncedCode() then
 				local newCurrentIndex = oldToNewIndex[unitData.currentIndex]
 				local newScanIndex = nextRetainedIndex(unitData.scanIndex or 1)
 				local legacyIndex = unitData.legacyIndex
+				local releaseActive = false
 				if legacyIndex then
 					local oldCount = #oldList.entries
 					if legacyIndex > oldCount then
@@ -1450,11 +1455,20 @@ if gadgetHandler:IsSyncedCode() then
 					elseif oldToNewIndex[legacyIndex] then
 						unitData.legacyIndex = oldToNewIndex[legacyIndex]
 					else
-						setTargetPassive(unitID, unitData)
+						releaseActive = true
 						newCurrentIndex = nil
 					end
 				elseif not newCurrentIndex then
-					setTargetPassive(unitID, unitData)
+					releaseActive = true
+				end
+				if releaseActive then
+					if deferRemoval then
+						-- Replay A/B parity: the release drops targets unit by unit in
+						-- its slow update, not list by list, and the order is synced.
+						unitData.pendingPassive = true
+					else
+						setTargetPassive(unitID, unitData)
+					end
 				end
 				assignTargetList(unitData, newList)
 				unitData.currentIndex = newCurrentIndex or 1
