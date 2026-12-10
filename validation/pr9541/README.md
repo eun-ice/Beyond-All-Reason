@@ -1,7 +1,7 @@
 # PR #9541: historical replay comparison branch
 
-This branch is a validation companion for PR #9541. The December runtime
-revision is `b97173eff0`. It is tested as a backport onto the release recorded
+This branch is a validation companion for PR #9541. The December compatibility
+changes are based on `b97173eff0`. It is tested as a backport onto the release recorded
 in the replays, `2da8472e87`, using Recoil `2026.09.03`.
 
 ## Validation, 2026-12-10
@@ -9,9 +9,17 @@ in the replays, `2da8472e87`, using Recoil `2026.09.03`.
 The initial 26-replay batch on `6c437fee54` had 21 matching runs, two
 divergences (`1c53186b` and `9675186b`), and three inconclusive runs with a
 baseline Lua error or baseline desync. Keep those results tied to that revision.
-The final December runtime is backported as `fb5f7cb335` (`parityfix4`).
-An earlier run of that backport matched `9675186b` through frame 114,300
-with zero engine desync warnings.
+The backport `fb5f7cb335` (`parityfix4`) matches the baseline through the
+planned endpoints of both problem replays. All state and event samples agree
+through frame 126,900 in `1c53186b` and 149,250 in `9675186b`. Both replay
+pairs completed without engine desync warnings or Lua errors.
+
+The allocation changes were tested on that backport with an instrumented
+overlay. In the 626,526-command window of `9675186b` (frames 102,000 to
+107,400), the sampled synced Lua peak dropped from 363.58 MiB to
+232.63 MiB. The baseline measured 109.58 MiB. The optimized overlay and
+baseline matched all 729 samples through the measurement endpoint at
+frame 109,200, with zero engine desync warnings.
 
 Two release-specific behaviors are emulated in the December runtime:
 

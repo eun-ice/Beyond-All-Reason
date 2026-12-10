@@ -40,12 +40,13 @@ local function targetKey(target)
 end
 
 local function targetEntryKey(targetData)
-	return table.concat({
-		targetKey(targetData.target),
-		targetData.alwaysSeen and "1" or "0",
-		targetData.ignoreStop and "1" or "0",
-		targetData.userTarget and "1" or "0",
-	}, ":")
+	return targetKey(targetData.target)
+		.. ":"
+		.. (targetData.alwaysSeen and "1" or "0")
+		.. ":"
+		.. (targetData.ignoreStop and "1" or "0")
+		.. ":"
+		.. (targetData.userTarget and "1" or "0")
 end
 
 local function sharedListKey(entries, teamID, allyTeam)

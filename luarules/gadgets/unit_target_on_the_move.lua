@@ -562,8 +562,11 @@ if gadgetHandler:IsSyncedCode() then
 		local firstIndex = not sentSharedTargetLists[list.id] and 1 or minIndex
 		if firstIndex then
 			local update = pendingTargetListUpdates[list.id]
-			if not update or firstIndex < update.firstIndex then
+			if not update then
 				pendingTargetListUpdates[list.id] = { list = list, firstIndex = firstIndex, nextIndex = firstIndex }
+			elseif firstIndex < update.firstIndex then
+				update.firstIndex = firstIndex
+				update.nextIndex = firstIndex
 			end
 		end
 		local references = pendingTargetListReferences
@@ -669,6 +672,8 @@ if gadgetHandler:IsSyncedCode() then
 	-- Explicit lists built this frame, declared here because appends invalidate them.
 	---@type table<string, any>
 	local explicitTargetListCache = {}
+	local appendedEntries = {}
+	local appendedUnitTargets = {}
 
 	local function assignAppendedTargetList(unitData, list)
 		local previous = unitData.targetList
@@ -735,7 +740,7 @@ if gadgetHandler:IsSyncedCode() then
 			-- command, so it must not rebuild the list it extends.
 			local incoming = targetList.sharedList and targetList.sharedList.entries or targetList
 			local lookup = previousList.lookup
-			local newEntries, added = {}, {}
+			local newEntries, added = appendedEntries, appendedUnitTargets
 			local room = targetLimit - #previousList.entries
 			for i = 1, #incoming do
 				if #newEntries >= room then
@@ -762,6 +767,10 @@ if gadgetHandler:IsSyncedCode() then
 						explicitTargetListCache = {}
 					end
 					firstNewIndex = #sharedList.entries - #newEntries + 1
+				end
+				for i = #newEntries, 1, -1 do
+					added[newEntries[i].target] = nil
+					newEntries[i] = nil
 				end
 			end
 			entries = sharedList.entries
