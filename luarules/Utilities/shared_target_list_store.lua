@@ -113,31 +113,39 @@ end
 
 ---Returns the list holding `source`'s entries followed by `newEntries`.
 ---
----A list with that value is reused when one exists. Otherwise a list with a
----single owner grows in place, which keeps a unit that receives its targets one
----command at a time from copying and hashing its whole list for every target.
----A list with several owners is copied once, for the owner that is leaving it.
----@param source SharedTargetList Must be indexed by content, i.e. have a key.
+---A list with that value is reused when `source` is indexed by content.
+---Otherwise a list with a single owner grows in place and leaves the content
+---index, so a unit that receives its targets one command at a time neither
+---copies nor hashes its list for every target. A list with several owners is
+---copied once, for the owner that is leaving it.
+---@param source SharedTargetList
 ---@param newEntries UnitTargetEntry[] Entries not yet present in `source`.
 ---@param exclusive boolean The caller is the only owner of `source`.
 ---@return SharedTargetList list
 ---@return boolean grown `source` itself was extended.
 function Store:getSharedTargetListWith(source, newEntries, exclusive)
-	local keyParts = { source.key }
-	for index = 1, #newEntries do
-		keyParts[#keyParts + 1] = targetEntryKey(newEntries[index])
-		keyParts[#keyParts + 1] = ";"
-	end
-	local key = table.concat(keyParts)
-	local list = self.sharedListsByKey[key]
-	if list then
-		return list, false
+	local key
+	if source.key or not exclusive then
+		local keyParts = { source.key or sharedListKey(source.entries, source.teamID, source.allyTeam) }
+		for index = 1, #newEntries do
+			keyParts[#keyParts + 1] = targetEntryKey(newEntries[index])
+			keyParts[#keyParts + 1] = ";"
+		end
+		key = table.concat(keyParts)
+		local list = self.sharedListsByKey[key]
+		if list then
+			return list, false
+		end
 	end
 
 	local count = #source.entries
 	if exclusive then
-		-- Cached removal results alias entry tables, so they cannot outlive the edit.
-		self:makeTargetListPrivate(source)
+		if source.key or source.unseenUntilShared then
+			self:makeTargetListPrivate(source)
+		else
+			-- Removal results cached for the shorter value no longer apply.
+			self.removalsByList[source] = nil
+		end
 		for index = 1, #newEntries do
 			local entry = newEntries[index]
 			source.entries[count + index] = entry
@@ -145,8 +153,6 @@ function Store:getSharedTargetListWith(source, newEntries, exclusive)
 				source.lookup[entry.target] = count + index
 			end
 		end
-		source.key = key
-		self.sharedListsByKey[key] = source
 		return source, true
 	end
 
@@ -164,7 +170,7 @@ function Store:getSharedTargetListWith(source, newEntries, exclusive)
 			lookup[entry.target] = count + index
 		end
 	end
-	list = self:createTargetList(entries, source.teamID, source.allyTeam, key, lookup)
+	local list = self:createTargetList(entries, source.teamID, source.allyTeam, key, lookup)
 	self.sharedListsByKey[key] = list
 	return list, false
 end

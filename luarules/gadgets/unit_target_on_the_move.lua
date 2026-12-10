@@ -722,7 +722,7 @@ if gadgetHandler:IsSyncedCode() then
 		end
 		local sharedList, firstNewIndex
 		local previousList = append and not prepend and data.targetList
-		if previousList and previousList.key then
+		if previousList then
 			-- Appending is the common way old widgets build a list, one target per
 			-- command, so it must not rebuild the list it extends.
 			local incoming = targetList.sharedList and targetList.sharedList.entries or targetList
@@ -750,7 +750,9 @@ if gadgetHandler:IsSyncedCode() then
 					targetListStore:getSharedTargetListWith(previousList, newEntries, previousList.refCount == 1)
 				if grown then
 					-- Lists cached for this frame may be the one that just changed.
-					explicitTargetListCache = {}
+					if next(explicitTargetListCache) then
+						explicitTargetListCache = {}
+					end
 					firstNewIndex = #sharedList.entries - #newEntries + 1
 				end
 			end
