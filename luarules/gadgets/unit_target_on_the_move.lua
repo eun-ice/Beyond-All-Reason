@@ -452,6 +452,7 @@ if gadgetHandler:IsSyncedCode() then
 		local changed = unitData.activeTarget ~= target or unitData.currentIndex ~= targetIndex
 		unitData.activeTarget = target
 		unitData.currentIndex = targetIndex
+		unitData.legacyIndex = nil
 		reapplyTarget(unitID, targetData)
 		if changed then
 			spSetUnitRulesParam(unitID, "unitTargetID", type(target) == "number" and target or nil)
@@ -499,6 +500,7 @@ if gadgetHandler:IsSyncedCode() then
 		end
 		unitData.activeTarget = nil
 		unitData.currentIndex = 1
+		unitData.legacyIndex = nil
 		dropAutomaticTargets(unitID, activeTarget)
 		if not restoreCommandTarget(unitID) then
 			spSetUnitTarget(unitID, nil)
@@ -707,6 +709,12 @@ if gadgetHandler:IsSyncedCode() then
 			-- Keep the active flag across a replacement, like per-unit lists do. The
 			-- next update then either selects a new target or releases the old one;
 			-- clearing the flag here would leave the previous weapon target in place.
+			-- Replay A/B parity: the release keeps the previous index next to the
+			-- kept active target and decides by that index whether a removed entry
+			-- was the active one. Remember it until the unit selects or releases.
+			if data.activeTarget ~= nil then
+				data.legacyIndex = data.legacyIndex or data.currentIndex
+			end
 			data.currentIndex = 1
 			data.scanIndex = 1
 		end
@@ -867,7 +875,16 @@ if gadgetHandler:IsSyncedCode() then
 			-- Replay A/B parity needs each unit to switch during its own update,
 			-- but the reduced list value is shared rather than copied per unit.
 			assignTargetList(unitData, replacement)
-			if index == unitData.currentIndex then
+			local legacyIndex = unitData.legacyIndex
+			if legacyIndex then
+				if index == legacyIndex then
+					if not selecting then
+						setTargetPassive(unitID, unitData)
+					end
+				elseif index < legacyIndex then
+					unitData.legacyIndex = legacyIndex - 1
+				end
+			elseif index == unitData.currentIndex then
 				if not selecting then
 					setTargetPassive(unitID, unitData)
 				end
@@ -899,7 +916,8 @@ if gadgetHandler:IsSyncedCode() then
 			return
 		end
 		-- Otherwise there really are targets to keep:
-		local oldIndex = unitData.currentIndex
+		local legacyIndex = unitData.legacyIndex
+		local oldIndex = legacyIndex or unitData.currentIndex
 		local currentIndex = oldIndex
 		local minIndex
 		local entries = {}
@@ -928,6 +946,9 @@ if gadgetHandler:IsSyncedCode() then
 		)
 		if currentIndex == 0 then
 			setTargetPassive(unitID, unitData)
+		elseif legacyIndex then
+			unitData.legacyIndex = currentIndex
+			unitData.currentIndex = 1
 		else
 			unitData.currentIndex = currentIndex
 			-- The active target remains the same.
@@ -1421,7 +1442,18 @@ if gadgetHandler:IsSyncedCode() then
 			if unitData.targetList == oldList then
 				local newCurrentIndex = oldToNewIndex[unitData.currentIndex]
 				local newScanIndex = nextRetainedIndex(unitData.scanIndex or 1)
-				if not newCurrentIndex then
+				local legacyIndex = unitData.legacyIndex
+				if legacyIndex then
+					local oldCount = #oldList.entries
+					if legacyIndex > oldCount then
+						unitData.legacyIndex = legacyIndex - (oldCount - #retainedEntries)
+					elseif oldToNewIndex[legacyIndex] then
+						unitData.legacyIndex = oldToNewIndex[legacyIndex]
+					else
+						setTargetPassive(unitID, unitData)
+						newCurrentIndex = nil
+					end
+				elseif not newCurrentIndex then
 					setTargetPassive(unitID, unitData)
 				end
 				assignTargetList(unitData, newList)
