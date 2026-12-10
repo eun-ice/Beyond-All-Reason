@@ -1,9 +1,31 @@
 # PR #9541: historical replay comparison branch
 
-This branch is a validation companion, not the proposed merge result.
-The current clean parent is `e3dd33508a3bbfbfa6b48694c3154635cd170438` (#9541),
-which includes #9787's fix for #9786. The current compatibility runtime is
-`44040cfb5fd263d786e794cadabca3b413f10dfd`.
+This branch is a validation companion for PR #9541. The December runtime
+revision is `b97173eff0`. It is tested as a backport onto the release recorded
+in the replays, `2da8472e87`, using Recoil `2026.09.03`.
+
+## Validation, 2026-12-10
+
+The initial 26-replay batch on `6c437fee54` had 21 matching runs, two
+divergences (`1c53186b` and `9675186b`), and three inconclusive runs with a
+baseline Lua error or baseline desync. Keep those results tied to that revision.
+The final December runtime is backported as `fb5f7cb335` (`parityfix4`).
+An earlier run of that backport matched `9675186b` through frame 114,300
+with zero engine desync warnings.
+
+Two release-specific behaviors are emulated in the December runtime:
+
+- `679ced3d48` tracks the release's old active-list index separately from the
+  real active target when a list is replaced. The replay therefore performs the
+  same release and Attack-target restore that the original index would trigger.
+  In `9675186b`, this was traced to unit 12055 at frame 92,475.
+- `b97173eff0` defers passive transitions during a slow validation pass to the
+  per-unit sweep, preserving the order of issued engine calls. The affected
+  releases were traced to frame 102,585 in `9675186b`.
+
+The clean PR releases by active target identity and uses its own work queue.
+The ordered engine calls matter to replay checksums even when the sampled
+gameplay state agrees.
 
 ## Validation, 2026-10-21
 
@@ -28,7 +50,7 @@ The clean PR includes shared lists/native batching, the review fixes and the
 512-entry limit. The companion restores historical command limits and timing.
 8192 remains a per-frame work budget, not a list-size limit.
 
-The companion adds two independently reviewable runtime commits:
+The October companion introduced two runtime commits:
 
 - `f66af828f0`: restore the 128-entry cap for old single/area commands. Compact
   commands and inherited builder lists remain uncapped. Tests assert the
@@ -99,8 +121,8 @@ transfer callbacks, not lobby resign/take or whole-game replay determinism.
 Use the replay's recorded game revision and engine as the baseline, not current
 master. Apply only the target-list/native-command runtime delta to a separate
 copy of that recorded revision; resolve old gadget-handler APIs explicitly.
-Use this branch's two compatibility commits for the parity variant and record
-both the source SHA and resulting backport SHA/patch hash. Do not change
+Use the compatibility runtime for the parity variant and record both the
+source SHA and resulting backport SHA or patch hash. Do not change
 unrelated unit definitions or balance to current master.
 
 Run identical recorded packets, engine, map, RNG seed, observer and endpoint
