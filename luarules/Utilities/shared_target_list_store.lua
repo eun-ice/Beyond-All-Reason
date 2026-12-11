@@ -18,6 +18,7 @@ local SharedTargetListStore = {}
 ---@field unseenUntilShared boolean? Expiry storage also belongs to a related reduced list
 ---@field validationIndex integer
 ---@field refCount integer
+---@field explicitInput boolean? The current-frame compact input cache may reuse this list.
 
 ---@class SharedTargetListRemoval
 ---@field entries UnitTargetEntry[]
