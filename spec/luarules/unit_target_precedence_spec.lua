@@ -186,21 +186,22 @@ end
 
 describe("Set Target precedence after shared-list updates", function()
 	for _, frame in ipairs({ 1, 15 }) do
-		it("reasserts targets outside the scan chunk on frame " .. frame, function()
+		it("leaves targets outside the historical scan chunk unchanged on frame " .. frame, function()
 			local g = loadTargetGadget(80)
 			for unitID = 1, 80 do
 				g.set(1000, false, true, unitID)
 				g.env.Spring.SetUnitTarget(unitID, 2000)
 			end
 			g.update(frame)
+			local scanned = frame == 15 and 0 or 32
 			for unitID = 1, 80 do
-				assert.are.equal(1000, g.targetsByUnit[unitID])
+				assert.are.equal(unitID <= scanned and 1000 or 2000, g.targetsByUnit[unitID])
 			end
 			assert.is_true(#g.checks <= 32)
 		end)
 	end
 
-	it("reasserts engaged targets after the scan budget is exhausted", function()
+	it("finishes the historical unit chunk even above 8192 checks", function()
 		local g = loadTargetGadget(400)
 		local targets = {}
 		for index = 1, 300 do
@@ -214,9 +215,9 @@ describe("Set Target precedence after shared-list updates", function()
 			return false
 		end)
 		g.update(1)
-		assert.are.equal(8192, #g.checks)
-		for unitID = 65, 400 do
-			assert.are.equal(1001, g.targetsByUnit[unitID])
+		assert.are.equal(79 * 128, #g.checks)
+		for unitID = 80, 400 do
+			assert.are.equal(2000, g.targetsByUnit[unitID])
 		end
 	end)
 
@@ -267,7 +268,7 @@ describe("Set Target precedence after shared-list updates", function()
 end)
 
 describe("Set Target scan budgets", function()
-	it("bounds shared validation on slow frames and eventually visits every list", function()
+	it("checks every list on the slow frame and bounds regular frames", function()
 		local g = loadTargetGadget(40)
 		g.command(g.env.CMD.WAIT)
 		for unitID = 1, 40 do
@@ -280,7 +281,11 @@ describe("Set Target scan budgets", function()
 		local seen = {}
 		for frame = 15, 18 do
 			g.update(frame)
-			assert.is_true(#g.trackingChecks <= 8192)
+			if frame == 15 then
+				assert.equal(40 * 300, #g.trackingChecks)
+			else
+				assert.is_true(#g.trackingChecks <= 8192)
+			end
 			for _, targetID in ipairs(g.trackingChecks) do
 				seen[targetID] = true
 			end
@@ -292,7 +297,7 @@ describe("Set Target scan budgets", function()
 		end
 	end)
 
-	it("continues acquiring targets on slow-update frames", function()
+	it("resumes acquisition one frame after a slow update", function()
 		local g = loadTargetGadget()
 		g.canTarget(function()
 			return false
@@ -302,11 +307,14 @@ describe("Set Target scan budgets", function()
 			return true
 		end)
 		g.update(15)
+		assert.is_nil(g.target())
+		assert.same({}, g.checks)
+		g.update(16)
 		assert.are.equal(1000, g.target())
 		assert.same({ 1000 }, g.checks)
 	end)
 
-	it("batches transferred targets without rebuilding shared lists in transfer callbacks", function()
+	it("removes transferred targets inside the transfer callback", function()
 		local teams = {}
 		local g = loadTargetGadget(80, teams)
 		local targets = {}
@@ -321,12 +329,13 @@ describe("Set Target scan budgets", function()
 			teams[targetID] = 1
 			g.env.gadget:UnitGiven(targetID, 1, 1)
 		end
-		assert.are.equal(originalID, g.env.GG.GetUnitTargetListID(1))
+		assert.are_not.equal(originalID, g.env.GG.GetUnitTargetListID(1))
+		assert.equal(400, #g.env.GG.GetUnitTargetList(1))
 		for frame = 1, 3 do
 			g.update(frame)
 		end
 		for unitID = 1, 80 do
-			assert.are.equal(312, #g.env.GG.GetUnitTargetList(unitID))
+			assert.are.equal(400, #g.env.GG.GetUnitTargetList(unitID))
 			assert.are.equal(1201, g.targetsByUnit[unitID])
 			assert.are.equal(g.env.GG.GetUnitTargetListID(1), g.env.GG.GetUnitTargetListID(unitID))
 		end
@@ -425,7 +434,7 @@ describe("Set Target scan budgets", function()
 		assert.are.equal(1001, g.target())
 	end)
 
-	it("shares validation removals with every owner before resuming target acquisition", function()
+	it("removes dead targets in scan order while sharing the resulting list", function()
 		local g = loadTargetGadget(80)
 		for unitID = 1, 80 do
 			g.set({ 1000, 1001 }, false, true, unitID)
@@ -435,7 +444,8 @@ describe("Set Target scan budgets", function()
 		g.update(1)
 		local reducedID = g.env.GG.GetUnitTargetListID(1)
 		assert.are_not.equal(originalID, reducedID)
-		for unitID = 1, 80 do
+		assert.are.equal(originalID, g.env.GG.GetUnitTargetListID(80))
+		for unitID = 1, 32 do
 			assert.are.equal(reducedID, g.env.GG.GetUnitTargetListID(unitID))
 			assert.are.equal(1001, g.env.GG.GetUnitTargetList(unitID)[1].target)
 		end
