@@ -199,6 +199,12 @@
 			"fast": "Fast",
 			"veryFast": "Very fast"
 		},
+		"rewind3d": {
+			"title": "3D REWIND",
+			"live": "Exit rewind",
+			"unavailable": "3D rewind requires a replay with full vision and PIP history enabled.",
+			"wait": "Waiting for PIP history. Try again after a few seconds of playback."
+		},
 		"pip": {
 			"tooltip": "Toggle Picture-in-Picture",
 			"switch": "Switch view with main view",
