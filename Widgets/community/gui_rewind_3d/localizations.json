@@ -1,0 +1,34 @@
+{
+  "en": {
+    "open": "3D Rewind",
+    "exit": "Exit",
+    "replay": "REPLAY",
+    "live": "LIVE",
+    "vision": "Switch to full spectator vision to rewind.",
+    "history": "3D Rewind needs the Picture-in-Picture minimap with history enabled.",
+    "wait": "Waiting for a few seconds of PIP history.",
+    "render": "3D Rewind could not draw the scene. See infolog.txt for details.",
+    "help": "Revisit the last 10 seconds. The match or replay keeps its current playback state.",
+    "controls": "Drag the timeline to seek. Press Esc to return to the current view.",
+    "back": "Play backwards",
+    "pause": "Pause rewind",
+    "play": "Play forwards",
+    "close": "Return to the current view"
+  },
+  "de": {
+    "open": "3D-Rückblick",
+    "exit": "Zurück",
+    "replay": "REPLAY",
+    "live": "LIVE",
+    "vision": "Für den Rückblick zur vollständigen Zuschauersicht wechseln.",
+    "history": "Der 3D-Rückblick benötigt die Bild-in-Bild-Minimap mit aktivierter Aufzeichnung.",
+    "wait": "Die Minimap braucht noch ein paar Sekunden für die Aufzeichnung.",
+    "render": "Der 3D-Rückblick konnte die Szene nicht zeichnen. Details stehen in infolog.txt.",
+    "help": "Zehn Sekunden zurückspringen. Spiel und Replay behalten ihren Wiedergabestatus.",
+    "controls": "Die Zeitleiste zum Spulen ziehen. Esc kehrt zur aktuellen Ansicht zurück.",
+    "back": "Rückwärts abspielen",
+    "pause": "Rückblick pausieren",
+    "play": "Vorwärts abspielen",
+    "close": "Zur aktuellen Ansicht zurückkehren"
+  }
+}
