@@ -10,14 +10,14 @@ The viewer opens paused about ten seconds before the latest recorded position. D
 
 ## Manual test installation
 
-Copy the entire `gui_rewind_3d` folder into your BAR data directory under `LuaUI/Widgets/`. Keep the manifest and translations next to the Lua file. Disable the older **Replay Rewind 3D** prototype if installed, then reload LuaUI or restart the match. The new widget is called **3D Rewind**.
+Copy the entire `gui_rewind_3d` folder into your BAR data directory under `LuaUI/Widgets/`. Keep the manifest and translations next to the Lua file. Reload LuaUI or restart the match. **3D Rewind** replaces the older **Replay Rewind 3D** prototype automatically on BAR versions that support widget replacement. If both controls appear, disable **Replay Rewind 3D** manually.
 
 ## Graphics
 
-Version 0.2 draws the recorded positions with map lighting, material and normal maps, reflections and soft projected shadows. Ground vehicles follow the current slope. Distant models skip the extra shadow pass.
+Version 0.2 draws the recorded positions with map lighting, material and normal maps, reflections and soft projected shadows. Ground vehicles follow the current slope. Distant models skip the extra shadow pass and use stronger team colors.
+
+During rewind, the viewer hides current ground shadows and draws the shadows of recorded units. When PIP has a history of trees and wrecks, the viewer shows them at the selected time.
 
 ## Limitations
 
 Only recorded history is available. Model orientation and flight height are approximate. The history does not record turret poses, animations or weapon effects. Terrain, HUD and sound reflect the current game. The simulation or replay continues unless paused separately.
-
-On native macOS, version 0.1 could show shadows without unit models. The updated renderer has been tested on Linux only.

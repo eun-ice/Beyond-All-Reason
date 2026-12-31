@@ -4,6 +4,7 @@ local widget = widget ---@type Widget
 function widget:GetInfo()
 	return {
 		name = "3D Rewind",
+		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
 		version = "0.2.0",
@@ -30,10 +31,12 @@ end
 local getGroundHeight = Spring.GetGroundHeight
 local isSphereInView = Spring.IsSphereInView
 local drawShape = gl.UnitShape
+local gaiaTeam = Spring.GetGaiaTeamID()
 local view ---@type PipHistoryView?
 local scene ---@type string?
 local shadowMask ---@type string?
 local shader ---@type integer?
+local shadowDensity ---@type number?
 local width, height, vpx, vpy = Spring.GetViewGeometry()
 local left, bottom, scale = 0, 0, 1 ---@type number, number, number
 local frame, first, last, rate = 0, 0, 0, 0 ---@type number, number, number, number
@@ -57,6 +60,11 @@ local function releaseTexture()
 end
 
 local function close()
+	-- Leave any lighting changes made by the map or the user intact.
+	if shadowDensity and gl.GetSun("shadowDensity", "ground") == 0 then
+		Spring.SetSunLighting({ groundShadowDensity = shadowDensity })
+	end
+	shadowDensity = nil
 	view = nil
 	dragging = false
 	releaseTexture()
@@ -124,7 +132,8 @@ local function createShader()
 			#version 150 compatibility
 			uniform sampler2D diffuse, material, normalMap, mask;
 			uniform samplerCube environment;
-			uniform vec3 team, sun, ambient, sunlight, specular;
+			uniform vec4 team; // w is zero for scenery
+			uniform vec3 sun, ambient, sunlight, specular;
 			uniform float shadowPass, hasNormal;
 			in vec2 uv;
 			in vec3 normal, tangent, toEye;
@@ -154,7 +163,7 @@ local function createShader()
 				}
 
 				vec4 texel = texture(diffuse, uv);
-				vec3 base = mix(texel.rgb, team, texel.a);
+				vec3 base = mix(texel.rgb, team.rgb, texel.a * team.a);
 				vec3 eye = normalize(toEye);
 				float lit = max(dot(n, sun), 0.0);
 				float metal = extra.g;
@@ -168,9 +177,10 @@ local function createShader()
 				vec3 fresnel = mix(reflectance, vec3(1.0), rim);
 				rgb += reflected * fresnel * (1.0 - 0.7 * rough) * occlusion;
 				rgb += specular * fresnel * gloss * lit * (3.0 - rough);
-				rgb += base * (texel.a * 0.35);
+				rgb += base * (texel.a * team.a * 0.35);
 				rgb += base * extra.r;
-				color = vec4(rgb, 1.0);
+				float tint = smoothstep(900.0, 3500.0, 1.0 / gl_FragCoord.w);
+				color = vec4(mix(rgb, team.rgb, tint * team.a * 0.55), 1.0);
 			}
 		]],
 		uniformInt = { diffuse = 0, material = 1, normalMap = 2, mask = 3, terrain = 4, environment = 5 },
@@ -248,6 +258,11 @@ local function toggle()
 	frame = math.max(first, last - 10 * fps)
 	rate = 0
 	view = history.newView(store)
+	-- Terrain already contains shadows from the live frame when DrawPreDecals runs.
+	shadowDensity = gl.GetSun("shadowDensity", "ground")
+	if shadowDensity then
+		Spring.SetSunLighting({ groundShadowDensity = 0 })
+	end
 	return true
 end
 
@@ -281,6 +296,49 @@ function widget:Update(dt)
 	frame = math.max(first, math.min(last, frame + rate * dt * fps))
 	if (frame == first and rate < 0) or (frame == last and rate > 0) then
 		rate = 0
+	end
+end
+
+-- Recoil draws features after our capture. Use the same feature ledger as PIP
+-- so reclaimed trees and wrecks appear only at the appropriate time.
+local function drawFeature(defID, id, entry)
+	local def = FeatureDefs[defID]
+	if not def or def.drawType ~= 0 then
+		return
+	end
+	if entry then
+		local y = getGroundHeight(entry.x, entry.z)
+		if not isSphereInView(entry.x, y, entry.z, def.radius) then
+			return
+		end
+		gl.PushMatrix()
+		gl.Translate(entry.x, y, entry.z)
+		gl.Rotate(entry.heading * 360 / 65536, 0, 1, 0)
+	else
+		gl.PushMatrix()
+		gl.FeatureMultMatrix(id)
+	end
+	gl.FeatureShapeTextures(defID, true)
+	gl.FeatureShape(defID, gaiaTeam, true)
+	gl.FeatureShapeTextures(defID, false)
+	gl.PopMatrix()
+end
+
+---@param state PipHistoryView
+local function drawFeatures(state)
+	local known = state:CollectFeatures(frame)
+	local visibleFeatures = Spring.GetVisibleFeatures(-1, 0, false, false)
+	gl.Uniform(uniforms.team, 0, 0, 0, 0)
+	gl.Uniform(uniforms.hasNormal, 0)
+	for i = 1, #visibleFeatures do
+		local id = visibleFeatures[i]
+		if not known[id] then
+			drawFeature(Spring.GetFeatureDefID(id), id)
+		end
+	end
+	for i = 1, state.featureCount do
+		local entry = state.features[i]
+		drawFeature(entry.defID, nil, entry)
 	end
 end
 
@@ -345,7 +403,7 @@ local function drawModels(count, shadows)
 			gl.Rotate(unit.angle, 0, 1, 0)
 			if not shadows then
 				local r, g, b = Spring.GetTeamColor(unit.team)
-				gl.Uniform(uniforms.team, r or 1, g or 1, b or 1)
+				gl.Uniform(uniforms.team, r or 1, g or 1, b or 1, 1)
 				if currentNormal ~= unit.normalMap then
 					currentNormal = unit.normalMap
 					local bound = currentNormal and gl.Texture(2, currentNormal)
@@ -396,9 +454,9 @@ end
 
 ---@param state PipHistoryView
 ---@param program integer
-local function drawUnits(state, program)
+local function drawScene(state, program)
 	local count, castShadows = collectUnits(state)
-	if count == 0 then
+	if count == 0 and not state.CollectFeatures then
 		return
 	end
 	gl.Blending(false)
@@ -418,6 +476,9 @@ local function drawUnits(state, program)
 	gl.Texture(5, "$reflection")
 	gl.DepthTest(GL.LEQUAL)
 	gl.DepthMask(true)
+	if state.CollectFeatures then
+		drawFeatures(state)
+	end
 	drawModels(count, false)
 	gl.UseShader(0)
 	gl.Texture(5, false)
@@ -428,8 +489,8 @@ local function drawUnits(state, program)
 	gl.DepthTest(false)
 end
 
--- Capture the terrain and historical models before Recoil draws the live units.
-function widget:DrawWorldPreUnit()
+-- Capture before DrawWorldPreUnit adds contact shadows for live buildings and wrecks.
+function widget:DrawPreDecals()
 	captured = false
 	if not view or not shader or not visible() or not fullView() or view.store ~= WG.pipHistoryStore then
 		return
@@ -447,7 +508,7 @@ function widget:DrawWorldPreUnit()
 		close()
 		return
 	end
-	drawUnits(view, shader)
+	drawScene(view, shader)
 	gl.CopyToTexture(scene, 0, 0, vpx, vpy, width, height)
 	captured = true
 end
