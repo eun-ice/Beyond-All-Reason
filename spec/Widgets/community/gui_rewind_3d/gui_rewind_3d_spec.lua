@@ -2,7 +2,7 @@ local SpecEnv = VFS.Include("spec/support/spec_env.lua")
 
 local function noop() end
 
-local function setupViewer(recording)
+local function setupViewer(recording, prepare)
 	local state = { density = 0.72, fullView = true, features = {} }
 	local store = {
 		GetRange = function()
@@ -88,6 +88,14 @@ local function setupViewer(recording)
 		WG = { pipHistoryStore = store },
 		includes = { ["luaui/Include/pip_history.lua"] = history },
 		Spring = {
+			GetIconData = noop,
+			GetMouseState = function()
+				return 0, 0
+			end,
+			TraceScreenRay = noop,
+			GetConfigInt = function(_, default)
+				return default
+			end,
 			IsReplay = function()
 				return true
 			end,
@@ -103,8 +111,11 @@ local function setupViewer(recording)
 			GetViewGeometry = function()
 				return 1200, 800, 0, 0
 			end,
-			GetConfigFloat = function()
-				return 1
+			GetConfigFloat = function(_, default)
+				return default
+			end,
+			GetCameraState = function()
+				return { name = "free" }
 			end,
 			GetCameraPosition = function()
 				return 0, 500, 0
@@ -133,13 +144,293 @@ local function setupViewer(recording)
 			Echo = noop,
 		},
 	})
+	if prepare then
+		prepare(env, store, state)
+	end
 	SpecEnv.include(env, "Widgets/community/gui_rewind_3d/gui_rewind_3d.lua")
 	env.widget:Initialize()
 	state.toggle()
 	return env.widget, state, graphics
 end
 
+local function setupAnimation()
+	local recording = {
+		outCount = 1,
+		outId = { 12 },
+		outDef = { 1 },
+		outTeam = { 3 },
+		outFlags = { 0 },
+		outX = { 50 },
+		outZ = { 80 },
+		uVX = { [12] = 0 },
+		uVZ = { [12] = 0 },
+		Materialize = function()
+			return true
+		end,
+	}
+	return setupViewer(recording, function(env, store, state)
+		store.liveCount, store.liveList = 1, { 12 }
+		store.tDef, store.tX, store.tZ = { [12] = 1 }, { [12] = 50 }, { [12] = 80 }
+		env.UnitDefs[1] = { radius = 30, isBuilding = true, canAttack = true, speed = 0, customParams = {} }
+		state.time, state.deleted, state.lists, state.static, state.reads = 900, {}, {}, 0, 0
+		env.Spring.TraceScreenRay = noop
+		env.Spring.GetGameFrame = function()
+			return state.time
+		end
+		env.Spring.GetUnitDefID = function()
+			if not state.dead then
+				return 1
+			end
+		end
+		env.Spring.GetUnitPieceList = function()
+			return { "foot", "aim", "turret" }
+		end
+		env.Spring.GetUnitPieceInfo = function(_, p)
+			return { isEmpty = p == 2 }
+		end
+		env.Spring.GetUnitPosition = function()
+			return 50, 23, 80
+		end
+		env.Spring.GetGroundNormal = function()
+			return 0, 1, 0
+		end
+		env.Spring.GetUnitHeading = function()
+			return state.time == 900 and 32000 or -32000
+		end
+		env.Spring.GetUnitPieceMatrix = function(_, p)
+			state.reads = state.reads + 1
+			assert.is_false(state.dead == true)
+			if p == 1 then
+				return 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, state.time - 900, 2, 3, 1
+			end
+			local angle = math.rad(state.time == 900 and 170 or -170)
+			local c, s = math.cos(angle), math.sin(angle)
+			return c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 10, 0, 1
+		end
+		local data = {}
+		env.VFS.PackS16 = function(values)
+			data[#data + 1] = { unpack(values) }
+			return tostring(#data)
+		end
+		env.VFS.UnpackS16 = function(key)
+			return data[tonumber(key)]
+		end
+		env.gl.CreateList = function(_, _, p)
+			return state.fail == p and 0 or p
+		end
+		env.gl.DeleteList = function(id)
+			state.deleted[#state.deleted + 1] = id
+		end
+		env.gl.Rotate = function(angle)
+			state.angle = angle
+		end
+		env.gl.MultMatrix = function(matrix)
+			state.matrix = matrix
+		end
+		env.gl.CallList = function(p)
+			state.lists[p] = state.matrix
+		end
+		env.gl.UnitShape = function()
+			state.static = state.static + 1
+		end
+	end)
+end
+
 describe("3D Rewind", function()
+	it("replays the recorded stride and turret turn after death in either direction", function()
+		local widget, state = setupAnimation()
+		state.toggle()
+		widget:GameFrame(900)
+		state.time = 903
+		widget:GameFrame(903)
+		state.dead = true
+		state.toggle()
+		widget:DrawPreDecals()
+		assert.equal(0, state.lists[1][13])
+		assert.is_nil(state.lists[2])
+		assert.near(math.sin(math.rad(170)), state.lists[3][9], 1e-6)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.05)
+		widget:DrawPreDecals()
+		assert.equal(1.5, state.lists[1][13])
+		assert.equal(180, state.angle)
+		assert.near(-1, state.lists[3][1], 1e-6)
+		assert.near(0, state.lists[3][9], 1e-6)
+		widget:Update(0.05)
+		widget:DrawPreDecals()
+		assert.equal(3, state.lists[1][13])
+		assert.near(math.sin(math.rad(-170)), state.lists[3][9], 1e-6)
+		widget:MousePress(366, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.equal(0, state.lists[1][13])
+		assert.equal(0, state.static)
+		widget:Shutdown()
+		assert.same({ 1, 3 }, state.deleted)
+	end)
+
+	it("keeps a reused unit ID from blending with the previous pose", function()
+		local widget, state = setupAnimation()
+		widget:GameFrame(900)
+		state.time = 903
+		widget:UnitCreated(12)
+		widget:GameFrame(903)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.05)
+		widget:DrawPreDecals()
+		assert.equal(0, state.lists[1][13])
+	end)
+
+	it("falls back to the static model when the pose ring wraps or a piece cannot be cached", function()
+		local widget, state = setupAnimation()
+		widget:GameFrame(900)
+		state.time = 9900
+		widget:GameFrame(9900)
+		widget:DrawPreDecals()
+		assert.is_true(state.static > 0)
+		assert.same({}, state.lists)
+		widget, state = setupAnimation()
+		state.fail = 3
+		widget:GameFrame(900)
+		widget:DrawPreDecals()
+		assert.same({ 1 }, state.deleted)
+		assert.is_true(state.static > 0)
+		assert.same({}, state.lists)
+	end)
+
+	it("discards pose history on loss of full vision and stops sampling", function()
+		local widget, state = setupAnimation()
+		widget:GameFrame(900)
+		assert.equal(2, state.reads)
+		state.fullView = false
+		widget:Update(0)
+		widget:GameFrame(903)
+		assert.equal(2, state.reads)
+		state.fullView = true
+		state.toggle()
+		widget:DrawPreDecals()
+		assert.is_true(state.static > 0)
+	end)
+
+	it("uses historical teams and definition icons at strategic zoom, falling back when zoomed in", function()
+		local zoom = 6000
+		local recording = {
+			outCount = 2,
+			outId = { 12, 14 },
+			outDef = { 1, 2 },
+			outTeam = { 3, 4 },
+			outFlags = { 0, 0 },
+			outX = { 50, 80 },
+			outZ = { 80, 100 },
+			uVX = { [12] = 0, [14] = 0 },
+			uVZ = { [12] = 0, [14] = 0 },
+			Materialize = function()
+				return true
+			end,
+		}
+		local widget, state = setupViewer(recording, function(env, _, ui)
+			ui.drawn, ui.shapes = {}, {}
+			env.UnitDefs[1].iconType = "bot"
+			env.UnitDefs[2] = { radius = 30, isBuilding = true, customParams = {}, iconType = "tower" }
+			env.Spring.GetCameraPosition = function()
+				return 0, zoom, 0
+			end
+			env.Spring.GetIconData = function(name)
+				return {
+					size = 1,
+					drawOrder = name == "bot" and 10 or 1,
+					atlasTexCoords = { atlasIndex = name == "bot" and 1 or 0, x0 = 0.1, x1 = 0.2, y0 = 0.3, y1 = 0.4 },
+				}
+			end
+			env.Spring.GetTeamColor = function(team)
+				return team / 10, 0, 1
+			end
+			env.gl.GetMatrixData = function()
+				return 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, zoom
+			end
+			env.gl.TextureInfo = function()
+				return { xsize = 512 }
+			end
+			env.gl.Texture = function(tex)
+				ui.bound = tex
+			end
+			env.gl.Color = function(r)
+				ui.red = r
+			end
+			env.gl.TexRect = function(_, _, _, _, x, y)
+				if ui.bound == "$icons" or ui.bound == "$icons1" then
+					ui.drawn[#ui.drawn + 1] = { ui.bound, ui.red, x, y }
+				end
+			end
+			env.gl.UnitShape = function(id)
+				ui.shapes[#ui.shapes + 1] = id
+			end
+		end)
+		widget:DrawPreDecals()
+		widget:DrawScreen()
+		assert.same({ { "$icons", 0.4, 0.1, 0.4 }, { "$icons1", 0.3, 0.1, 0.4 } }, state.drawn)
+		assert.same({}, state.shapes)
+		state.drawn = {}
+		zoom = 500
+		widget:DrawPreDecals()
+		widget:DrawScreen()
+		assert.same({}, state.drawn)
+		assert.same({ 1, 2 }, state.shapes)
+	end)
+
+	it("freezes clean terrain and depth while the replay advances, refreshing both after a camera move", function()
+		local cameraX, cameraY = 0, 0
+		local widget, state, graphics = setupViewer(nil, function(env)
+			env.Game.mapSizeX, env.Game.mapSizeZ = 4096, 4096
+			env.Spring.GetCameraState = function()
+				return { name = "ta", height = 500 }
+			end
+			env.Spring.GetCameraPosition = function()
+				return cameraX, cameraY, 0
+			end
+		end)
+		local images, copies, deleted = 0, {}, {}
+		local capturedHeights = 0
+		graphics.Texture = function(_, tex)
+			return tex == "$heightmap"
+		end
+		graphics.RenderToTexture = function()
+			capturedHeights = capturedHeights + 1
+		end
+		graphics.GetMatrixData = function()
+			return 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, cameraX, cameraY, 0, 1
+		end
+		graphics.CreateTexture = function()
+			images = images + 1
+			return "image" .. images
+		end
+		graphics.CopyToTexture = function(texture)
+			copies[texture] = (copies[texture] or 0) + 1
+		end
+		graphics.DeleteTexture = function(texture)
+			deleted[texture] = true
+		end
+		assert.is_true(widget:GetInfo().layer > 999)
+		widget:DrawPreDecals()
+		cameraY = 40
+		widget:UnsyncedHeightMapUpdate()
+		widget:Update(1)
+		widget:DrawPreDecals()
+		assert.same({ image1 = 1, image2 = 1, image3 = 1 }, copies)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.equal(903, state.gameFrame)
+		assert.same({ image1 = 2, image2 = 1, image3 = 1 }, copies)
+		assert.equal(1, capturedHeights)
+		cameraX = 5
+		widget:DrawPreDecals()
+		assert.equal(2, capturedHeights)
+		assert.same({ image1 = 3, image2 = 2, image3 = 2 }, copies)
+		widget:KeyPress(27)
+		assert.same({ image1 = true, image2 = true, image3 = true, image4 = true }, deleted)
+	end)
+
 	it("draws unchanged and historical features even without units", function()
 		local widget, state = setupViewer()
 		widget:DrawPreDecals()
@@ -210,6 +501,74 @@ describe("3D Rewind", function()
 		widget:DrawPreDecals()
 		assert.is_true(state.gameFrame < 900)
 		assert.same({ 0.6, 0.25, 0, paint }, state.condition)
+	end)
+
+	it("replays charge and bars after a shield generator dies, including outside the model frustum", function()
+		local recording = {
+			outCount = 1,
+			outId = { 12 },
+			outDef = { 1 },
+			outTeam = { 3 },
+			outFlags = { 0 },
+			outX = { 50 },
+			outZ = { 80 },
+			uVX = { [12] = 0 },
+			uVZ = { [12] = 0 },
+			outHealth = { 25 },
+			outBuild = { 1 }, ---@type number[]
+			Materialize = function()
+				return true
+			end,
+		}
+		local drawn, enabled, dead, offscreen = {}, 1, false, false
+		local widget = setupViewer(recording, function(env, store)
+			store.liveCount, store.liveList = 1, { 12 }
+			store.tDef, store.tX, store.tZ = { [12] = 1 }, { [12] = 50 }, { [12] = 80 }
+			env.UnitDefs[1].speed = 0
+			env.UnitDefs[1].customParams = { shield_radius = "550", shield_power = "5000" }
+			env.Spring.GetUnitDefID = function()
+				return not dead and 1 or nil
+			end
+			env.Spring.GetUnitShieldState = function(id)
+				assert.is_false(dead)
+				assert.equal(12, id)
+				return enabled, 3000
+			end
+			env.Spring.IsSphereInView = function(_, _, _, radius)
+				return not offscreen or radius == 550
+			end
+			env.gl.CreateList = function()
+				return 99
+			end
+			env.gl.Color = function(level, kind, blue)
+				if blue == 0 then
+					drawn[#drawn + 1] = { kind, level }
+				end
+			end
+			env.gl.CallList = function(list)
+				drawn[#drawn + 1] = list
+			end
+		end)
+		widget:GameFrame(900)
+		enabled = 0
+		widget:GameFrame(903)
+		dead = true
+		widget:DrawPreDecals()
+		assert.same({ 99, { 0, 0.25 }, { 1, 0.6 } }, drawn)
+		offscreen, drawn = true, {}
+		widget:DrawPreDecals()
+		assert.same({ 99 }, drawn)
+		offscreen, drawn = false, {}
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.11)
+		widget:DrawPreDecals()
+		assert.same({ { 0, 0.25 } }, drawn)
+		recording.outBuild[1], drawn = 0.45, {}
+		widget:DrawPreDecals()
+		assert.same({ { 0.5, 0.45 } }, drawn)
+		recording.outBuild[1], recording.outHealth[1], drawn = 1, 100, {}
+		widget:DrawPreDecals()
+		assert.same({}, drawn)
 	end)
 
 	it("uses recorded projectile positions even when no models are in view", function()
