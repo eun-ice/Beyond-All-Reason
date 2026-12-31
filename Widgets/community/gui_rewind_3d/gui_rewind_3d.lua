@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.5.2",
+		version = "0.6.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -304,7 +304,356 @@ local function restoreSounds()
 	end
 end
 
+-- BAR forwards muzzle flashes and impacts at simulation time, even while the viewer is closed.
+local audio = {}
+do
+	local slots = 300 * fps
+	---@class (private) RewindSoundFrame
+	---@field frame integer
+	---@field n integer
+	---@field voice string?
+	---@field [integer] number
+
+	local log = {} ---@type table<number, RewindSoundFrame>
+	local lastShot = {} ---@type table<number, number>
+	local pruneAt = 0
+	local source ---@type PipHistoryStore?
+	local latest, start = -1, math.huge ---@type integer, number
+	local previous, current = {}, {}
+	local cursor ---@type number?
+	local playing = {} ---@type table<string, boolean>
+	local sounds = {}
+	local stop = Spring.StopSoundByFilename --[[@as (fun(name: string, channel: string): boolean)?]]
+
+	local function clear()
+		log, lastShot = {}, {}
+		source, latest, start, pruneAt = nil, -1, math.huge, 0
+	end
+
+	local function recordFrame()
+		local store = WG.pipHistoryStore
+		if not store or not fullView() then
+			return
+		end
+		local f = Spring.GetGameFrame()
+		if store ~= source or f < latest then
+			clear()
+			source, start = store, f
+		end
+		latest = f
+		if f >= pruneAt then
+			for key, expires in pairs(lastShot) do
+				if expires < f then
+					lastShot[key] = nil
+				end
+			end
+			pruneAt = f + 5 * fps
+		end
+		local slot = f % slots
+		local row = log[slot] ---@type RewindSoundFrame?
+		if not row or row.frame ~= f then
+			row = { frame = f, n = 0 }
+			log[slot] = row
+		end
+		return row
+	end
+
+	-- Positive weapon IDs denote shots, negative IDs denote impacts.
+	local function append(row, id, x, y, z)
+		local n = row.n
+		if n >= 128 then
+			return
+		end
+		row[n + 1], row[n + 2], row[n + 3], row[n + 4] = id, x, y, z
+		row.n = n + 4
+	end
+
+	local function shot(row, id, owner, x, y, z)
+		local w = WeaponDefs[id]
+		if not w then
+			return
+		end
+		if owner then
+			local key = id * (Game.maxUnits or 65536) + owner
+			local untilFrame = lastShot[key] ---@type number?
+			if untilFrame and untilFrame >= row.frame then
+				return
+			end
+			local span = w.type == "BeamLaser" and (w.beamtime or 0) or 0
+			if w.soundTrigger then
+				span = math.max(span, (w.salvoDelay or 0) * ((w.salvoSize or 1) - 1))
+			end
+			lastShot[key] = row.frame + math.floor(span * fps)
+		end
+		append(row, id, x, y, z)
+	end
+
+	function widget:BarrelfireBatch(events, count)
+		local row = recordFrame()
+		if not row then
+			return
+		end
+		for i = 1, count, 5 do
+			shot(row, events[i + 3], events[i + 4], events[i], events[i + 1], events[i + 2])
+		end
+	end
+
+	function widget:VisibleExplosionBatch(events, count)
+		local row = recordFrame()
+		if not row then
+			return
+		end
+		for i = 1, count, 5 do
+			local x, y, z, id, owner = events[i], events[i + 1], events[i + 2], events[i + 3], events[i + 4]
+			local w = WeaponDefs[id] ---@type { type: string }?
+			if w then
+				-- Instant beams don't have a separate barrel-fire callback.
+				if owner and owner >= 0 and w.type == "BeamLaser" then
+					local ox, oy, oz = Spring.GetUnitPosition(owner)
+					if ox then
+						shot(row, id, owner, ox, oy, oz)
+					end
+				end
+				append(row, -id, x, y, z)
+			end
+		end
+	end
+
+	-- Notifications publishes its caption when the voice actually starts, after queue delays.
+	local messages, original, observer, notifications ---@type table?, function?, function?, table?
+	local captions, voices = {}, {}
+
+	function audio.detach()
+		if messages and messages.addMessage == observer then
+			messages.addMessage = original
+		end
+		messages, original, observer, notifications = nil, nil, nil, nil
+		captions, voices = {}, {}
+	end
+
+	local function announce(event)
+		local api = notifications
+		if not api or not api.getSpoken() or api.getVolume() <= 0 then
+			return
+		end
+		local row = recordFrame()
+		if row then
+			row.voice = event
+		end
+	end
+
+	function audio.update()
+		local api = WG.notifications
+		if source then
+			local f = Spring.GetGameFrame()
+			if source ~= WG.pipHistoryStore or not fullView() or f < latest then
+				clear()
+			else
+				latest = f
+			end
+		end
+		if
+			not (
+				fullView()
+				and WG.pipHistoryStore
+				and api
+				and api.getNotificationList
+				and api.getSpoken
+				and api.getVolume
+			)
+		then
+			if notifications then
+				audio.detach()
+			end
+			return
+		end
+		if api == notifications and messages == WG.messages then
+			return
+		end
+		audio.detach()
+		notifications = api
+		messages = WG.messages
+		if not messages or not messages.addMessage then
+			return
+		end
+		for _, info in ipairs(api.getNotificationList()) do
+			local text = info[3] and BAR.I18N(info[3])
+			if text and (info[4] or 0) > 0 then
+				captions[text] = info[1]
+			end
+		end
+		local forward = messages.addMessage
+		original = forward
+		local function observe(text)
+			if observer == observe and api == WG.notifications and captions[text] then
+				announce(captions[text])
+			end
+			return forward(text)
+		end
+		observer = observe
+		messages.addMessage = observe
+	end
+
+	-- With captions off only the notification request (not its queue time) is available.
+	function widget:NotificationEvent(msg)
+		local api = notifications
+		if not api or (observer and api.getMessages and api.getMessages()) then
+			return
+		end
+		local event, player, force = msg:match("^(%S+) (%-?%d+)(.*)$")
+		local locked = WG.lockcamera and WG.lockcamera.GetPlayerID and WG.lockcamera.GetPlayerID()
+		if not event or (force ~= " y" and (not locked or locked ~= tonumber(player))) then
+			return
+		end
+		local enabled = api["getNotification" .. event]
+		if enabled and enabled() then
+			announce(event)
+		end
+	end
+
+	local function voiceFile(event)
+		if voices[event] == nil then
+			local folder = "sounds/voice/" .. Spring.GetConfigString("voiceset", "en/cephis") .. "/"
+			if #VFS.DirList(folder, "*.wav") == 0 then
+				folder = "sounds/voice/en/cephis/"
+			end
+			local function find(root)
+				for i = 0, 20 do
+					local path = root .. event .. (i > 0 and tostring(i) or "") .. ".wav"
+					if VFS.FileExists(path) then
+						return path
+					end
+				end
+			end
+			local path = find(folder)
+			if not path and Spring.GetConfigInt("NotificationsSubstitute", 0) == 1 then
+				path = find("sounds/voice/en/cephis/")
+			end
+			voices[event] = path or false
+		end
+		return voices[event]
+	end
+
+	local function playVoice(event)
+		local api = WG.notifications
+		if api and api.getSpoken and api.getSpoken() and api.getVolume and muted.snd_volui then
+			local path = voiceFile(event)
+			if path then
+				Spring.PlaySoundFile(path, api.getVolume() * muted.snd_volui * 0.01)
+				if stop then
+					playing[path] = true
+				end
+			end
+		end
+	end
+
+	local function weaponSample(id, wet)
+		local key = wet and id - 65536 or id
+		if sounds[key] == nil then
+			local def = WeaponDefs[math.abs(id)]
+			local list = def and (id > 0 and def.fireSound or (id < 0 and def.hitSound))
+			local sample = list and list[wet and 2 or 1]
+			sounds[key] = sample and sample.name and sample.name ~= "" and sample.id ~= 0 and sample or false
+		end
+		return sounds[key]
+	end
+
+	local budget = 0
+	local function weapon(id, x, y, z)
+		if budget == 0 or not muted.snd_volbattle or not isSphereInView(x, y, z, 240) then
+			return
+		end
+		local sample = weaponSample(id, id < 0 and y <= 0 and getGroundHeight(x, z) < 0)
+		if sample then
+			budget = budget - 1
+			Spring.PlaySoundFile(sample.name, sample.volume * muted.snd_volbattle * 0.01, x, y, z)
+			if stop then
+				playing[sample.name] = true
+			end
+		end
+	end
+
+	-- The battle and UI channels stay muted. Use general only during forward playback.
+	function audio.pause()
+		if cursor then
+			if stop then
+				for path in pairs(playing) do
+					stop(path, "general")
+				end
+				playing = {}
+			end
+			muteChannel("snd_volgeneral")
+			cursor = nil
+		end
+	end
+
+	function audio.resume()
+		if not cursor and muted.snd_volgeneral then
+			Spring.SetConfigInt("snd_volgeneral", muted.snd_volgeneral, true)
+			cursor = frame
+		end
+	end
+
+	---@param state PipHistoryView
+	function audio.draw(state)
+		local from = cursor or frame
+		if cursor then
+			cursor = frame
+		end
+		local forward = frame > from and frame - from <= fps * 0.5
+		local oldest = math.max(start, latest - slots + 1)
+		budget = 16
+		if forward then
+			for f = math.floor(from) + 1, math.floor(frame) do
+				local row = log[f % slots] ---@type RewindSoundFrame?
+				if row and row.frame == f and f >= oldest then
+					if row.voice then
+						playVoice(row.voice)
+					end
+					for i = 1, row.n, 4 do
+						weapon(row[i], row[i + 1], row[i + 2], row[i + 3])
+					end
+				end
+			end
+			-- PIP retains a smaller set of impacts and heavy beams beyond the audio log.
+			if from < oldest then
+				for i = 1, state.explosionCount or 0 do
+					local e = state.explosions[i]
+					if e.frame > from and e.frame <= frame and e.frame < oldest then
+						weapon(-e.weaponDefID, e.x, getGroundHeight(e.x, e.z), e.z)
+					end
+				end
+				for i = 1, state.beamCount or 0 do
+					local b = state.beams[i]
+					if b.frame > from and b.frame <= frame and b.frame < oldest then
+						weapon(b.weaponDefID, b.ox, getGroundHeight(b.ox, b.oz) + 32, b.oz)
+					end
+				end
+			end
+		end
+		-- PIP samples long flights. A correction to an existing track isn't a launch.
+		for id in pairs(current) do
+			current[id] = nil
+		end
+		for i = 1, state.projectileCount or 0 do
+			local p = state.projectiles[i]
+			if p.id and p.weaponDefID and WeaponDefs[p.weaponDefID] then
+				current[p.id] = p.weaponDefID
+				if
+					forward
+					and previous[p.id] ~= p.weaponDefID
+					and (frame < oldest or WeaponDefs[p.weaponDefID].type ~= "Cannon")
+				then
+					weapon(p.weaponDefID, p.x, getGroundHeight(p.x, p.z) + 16, p.z)
+				end
+			end
+		end
+		previous, current = current, previous
+	end
+end
+
 local function close()
+	audio.pause()
 	restoreSounds()
 	restoreMinimap()
 	restoreTopbar()
@@ -1410,16 +1759,19 @@ local function toggle()
 end
 
 function widget:Initialize()
+	audio.update()
 	resize()
 	updateChat()
 	widgetHandler:AddAction("rewind3d", toggle, nil, "tp")
 end
 
 function widget:LanguageChanged()
+	audio.detach()
 	title, exitLabel, sourceLabel = nil, nil, nil
 end
 
 function widget:Shutdown()
+	audio.detach()
 	disconnectChat()
 	for _, model in pairs(models) do
 		if model then
@@ -1452,6 +1804,7 @@ function widget:Shutdown()
 end
 
 function widget:Update(dt)
+	audio.update()
 	updateChat()
 	if
 		hud.store
@@ -1472,6 +1825,9 @@ function widget:Update(dt)
 	end
 	-- BAR's Battle Volume Controller recalculates the channel on zoom and damage.
 	muteChannel("snd_volbattle")
+	if rate <= 0 then
+		audio.pause()
+	end
 	useTopbar()
 	first, last = startFrame, endFrame
 	frame = math.max(first, math.min(last, frame + rate * dt * fps))
@@ -2327,6 +2683,7 @@ function widget:DrawPreDecals()
 	gl.LoadMatrix(groundCamera.view)
 	drawScene(view, shader)
 	gl.PopMatrix()
+	audio.draw(view)
 	sceneFrame = frame
 	gl.CopyToTexture(scene, 0, 0, vpx, vpy, width, height)
 	captured = true
@@ -2757,6 +3114,7 @@ function widget:DrawScreen()
 end
 
 local function seek(x)
+	audio.pause()
 	local fraction = ((x - left) / scale - trackLeft) / (trackRight - trackLeft)
 	frame = first + math.min(1, math.max(0, fraction)) * (last - first)
 	syncMinimap()
@@ -2779,10 +3137,13 @@ function widget:MousePress(x, y, button)
 		rate = 0
 		seek(x)
 	elseif item == "back" then
+		audio.pause()
 		rate = -1
 	elseif item == "play" then
+		audio.resume()
 		rate = 1
 	elseif item == "pause" then
+		audio.pause()
 		rate = 0
 	end
 	return true

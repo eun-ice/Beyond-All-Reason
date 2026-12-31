@@ -726,6 +726,200 @@ describe("3D Rewind", function()
 		assert.same({ image1 = true, image2 = true, image3 = true, image4 = true }, deleted)
 	end)
 
+	it("plays recorded shots, wet impacts and the announcer once when crossing their frame forwards", function()
+		local now, calls, stopped, captions = 902, {}, {}, {}
+		local function forward(text)
+			captions[#captions + 1] = text
+		end
+		local messages = { addMessage = forward }
+		local volume = { snd_volgeneral = 60, snd_volbattle = 50, snd_volui = 80 }
+		local widget, state = setupViewer(nil, function(env)
+			env.Spring.GetGameFrame = function()
+				return now
+			end
+			env.Spring.GetConfigInt = function(k, default)
+				return volume[k] or default
+			end
+			env.Spring.SetConfigInt = function(k, v)
+				volume[k] = v
+			end
+			env.Spring.GetConfigString = function()
+				return "en/test"
+			end
+			env.Spring.GetGroundHeight = function()
+				return -30
+			end
+			env.Spring.PlaySoundFile = function(...)
+				calls[#calls + 1] = { ... }
+			end
+			env.Spring.StopSoundByFilename = function(name, channel)
+				stopped[name] = channel
+			end
+			env.WeaponDefs[3] = {
+				type = "Cannon",
+				fireSound = { { name = "shot", volume = 2 } },
+				hitSound = { { name = "hit", volume = 1 }, { name = "splash", volume = 4 } },
+			}
+			env.WG.messages = messages
+			env.WG.notifications = {
+				getSpoken = function()
+					return true
+				end,
+				getVolume = function()
+					return 0.5
+				end,
+				getNotificationList = function()
+					return { { "NukeLaunched", true, "nuke", 1 } }
+				end,
+			}
+			env.VFS.DirList = function()
+				return { "file" }
+			end
+			env.VFS.FileExists = function(path)
+				return path == "sounds/voice/en/test/NukeLaunched1.wav"
+			end
+		end)
+		state.toggle()
+		widget:BarrelfireBatch({ 10, 12, 20, 3, 111, 10, 12, 20, 3, 111 }, 10)
+		now = 904
+		messages.addMessage("nuke")
+		now = 905
+		widget:VisibleExplosionBatch({ 90, -1, 50, 3, 111 }, 5)
+		now = 1200
+		state.toggle()
+		widget:DrawPreDecals()
+		assert.same({}, calls)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.same({ { "shot", 1, 10, 12, 20 } }, calls)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		widget:DrawPreDecals()
+		assert.same({ "sounds/voice/en/test/NukeLaunched1.wav", 0.4 }, calls[2])
+		assert.same({ "splash", 2, 90, -1, 50 }, calls[3])
+		assert.equal(3, #calls)
+		widget:MousePress(366, 48, 1)
+		widget:Update(0.2)
+		widget:DrawPreDecals()
+		assert.equal(0, volume.snd_volgeneral)
+		assert.equal("general", stopped.shot)
+		assert.equal(3, #calls)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.2)
+		widget:DrawPreDecals()
+		assert.equal(6, #calls)
+		widget:MousePress(600, 42, 1)
+		widget:MouseMove(800)
+		widget:MouseRelease()
+		widget:DrawPreDecals()
+		assert.equal(6, #calls)
+		assert.same({ "nuke" }, captions)
+		widget:Shutdown()
+		assert.equal(forward, messages.addMessage)
+		assert.equal(60, volume.snd_volgeneral)
+	end)
+
+	it("filters uncaptioned announcements and forgets them on vision loss", function()
+		local now, spoken, count = 901, false, 0
+		local widget, state = setupViewer(nil, function(env)
+			env.Spring.GetGameFrame = function()
+				return now
+			end
+			env.Spring.GetConfigString = function()
+				return "en/test"
+			end
+			env.Spring.PlaySoundFile = function()
+				count = count + 1
+			end
+			env.WG.notifications = {
+				getNotificationList = function()
+					return {}
+				end,
+				getMessages = function()
+					return false
+				end,
+				getSpoken = function()
+					return spoken
+				end,
+				getVolume = function()
+					return 1
+				end,
+				getNotificationNeutralCommanderDied = function()
+					return true
+				end,
+			}
+			env.VFS.DirList = function()
+				return { "file" }
+			end
+			env.VFS.FileExists = function()
+				return true
+			end
+		end)
+		widget:NotificationEvent("NeutralCommanderDied 2 y")
+		spoken, now = true, 902
+		widget:NotificationEvent("NeutralCommanderDied 2")
+		now = 904
+		widget:NotificationEvent("NeutralCommanderDied 2 y")
+		now = 1200
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.equal(0, count)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.equal(1, count)
+		state.fullView = false
+		widget:Update(0)
+		state.fullView = true
+		state.toggle()
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.2)
+		widget:DrawPreDecals()
+		assert.equal(1, count)
+	end)
+
+	it("tracks projectile launches, ignores course changes and skips stale audio after a long render gap", function()
+		local calls = {}
+		local recording = {
+			outCount = 0,
+			Materialize = function()
+				return true
+			end,
+			projectileCount = 1,
+			projectiles = { { id = 10, weaponDefID = 2, x = 3, z = 6, dirX = 1, dirZ = 1, alpha = 1 } },
+			explosionCount = 1,
+			explosions = { { frame = 902, x = 10, z = 20, weaponDefID = 2 } },
+		}
+		local widget = setupViewer(recording, function(env)
+			env.WeaponDefs[2] = {
+				type = "MissileLauncher",
+				fireSound = { { name = "launch", volume = 1 } },
+				hitSound = {
+					{ name = "hit", volume = 1 },
+				},
+			}
+			env.Spring.PlaySoundFile = function(name)
+				calls[#calls + 1] = name
+			end
+		end)
+		widget:DrawPreDecals()
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.same({ "hit" }, calls)
+		recording.projectiles[1].id = 20
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		recording.projectiles[1].x = 16
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		recording.explosions[1].frame = 930
+		widget:Update(1)
+		widget:DrawPreDecals()
+		assert.same({ "hit", "launch" }, calls)
+	end)
+
 	it("mutes live channels in memory through zoom changes and restores them on exit", function()
 		local volume = { snd_volgeneral = 64, snd_volunitreply = 32, snd_volui = 43, snd_volbattle = 71 }
 		local widget, state, graphics = setupViewer(nil, function(env)
