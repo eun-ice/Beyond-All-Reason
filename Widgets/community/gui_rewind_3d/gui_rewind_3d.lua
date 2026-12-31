@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.2.0",
+		version = "0.3.0",
 		license = "GNU GPL, v2 or later",
 		layer = -99999,
 		enabled = true,
@@ -86,11 +86,179 @@ end
 
 local uniforms = {}
 
+-- PIP stores only X/Z for weapon effects. Expand their segments towards the camera
+-- in view space, using the same game frame for seeks, pauses and reverse playback.
+local effectShader ---@type integer?
+local function createEffectShader()
+	effectShader = gl.CreateShader({
+		vertex = [[
+			#version 150 compatibility
+			out vec2 uv;
+			out vec4 tint;
+			out float age;
+			void main() {
+				vec4 point = gl_ModelViewMatrix * gl_Vertex;
+				uv = gl_MultiTexCoord0.xy;
+				age = gl_MultiTexCoord0.w;
+				tint = gl_Color;
+				float radius = gl_MultiTexCoord0.z;
+				if (age < 0.0) {
+					vec2 dir = (gl_ModelViewMatrix * vec4(gl_MultiTexCoord1.xyz, 0.0)).xy;
+					point.xy += vec2(-dir.y, dir.x) * (radius * uv.y / max(0.01, length(dir)));
+				} else {
+					point.xy += uv * radius;
+				}
+				gl_Position = gl_ProjectionMatrix * point;
+			}
+		]],
+		fragment = [[
+			#version 150 compatibility
+			in vec2 uv;
+			in vec4 tint;
+			in float age;
+			out vec4 color;
+			void main() {
+				if (age < 0.0) {
+					float core = exp(-85.0 * uv.y * uv.y);
+					float halo = exp(-5.0 * uv.y * uv.y);
+					float fade = age < -1.0 ? 0.12 + 0.88 * uv.x * uv.x : 1.0;
+					color = vec4((vec3(core) + tint.rgb * halo) * tint.a * fade, 0.0);
+					return;
+				}
+				vec2 p = uv * 6.0 + vec2(0.0, age * 4.0);
+				float r = length(uv) + 0.06 * sin(p.x + sin(p.y)) * sin(p.y * 1.6);
+				float plume = (1.0 - smoothstep(0.18, 0.94, r)) * (1.0 - age);
+				float fire = max(0.0, 1.0 - age * 2.4);
+				vec3 flame = mix(vec3(1.0, 0.29, 0.035), vec3(1.0, 0.95, 0.67), fire * plume);
+				float smoke = plume * (1.0 - fire) * 0.52;
+				color = vec4(flame * (2.1 * fire * plume) + vec3(0.16, 0.14, 0.13) * smoke, smoke);
+			}
+		]],
+	})
+	if not effectShader or effectShader == 0 then
+		Spring.Echo(gl.GetShaderLog())
+		effectShader = nil
+	end
+end
+
+local function streak(x, y, z, tx, ty, tz, radius, kind)
+	gl.MultiTexCoord(1, tx - x, ty - y, tz - z)
+	gl.TexCoord(0, -1, radius, kind)
+	gl.Vertex(x, y, z)
+	gl.TexCoord(1, -1, radius, kind)
+	gl.Vertex(tx, ty, tz)
+	gl.TexCoord(1, 1, radius, kind)
+	gl.Vertex(tx, ty, tz)
+	gl.TexCoord(0, 1, radius, kind)
+	gl.Vertex(x, y, z)
+end
+
+local function impact(x, y, z, radius, age)
+	gl.TexCoord(-1, -1, radius, age)
+	gl.Vertex(x, y, z)
+	gl.TexCoord(1, -1, radius, age)
+	gl.Vertex(x, y, z)
+	gl.TexCoord(1, 1, radius, age)
+	gl.Vertex(x, y, z)
+	gl.TexCoord(-1, 1, radius, age)
+	gl.Vertex(x, y, z)
+end
+
+local function impactSize(weaponDefID)
+	local weapon = WeaponDefs[weaponDefID]
+	local radius = (weapon and weapon.damageAreaOfEffect or 32) * 0.55
+	return math.max(12.0, math.min(145.0, radius))
+end
+
+local burstLocations = {}
+---@param state PipHistoryView
+local function lightImpacts(state)
+	local count = 0
+	for i = state.explosionCount or 0, 1, -1 do
+		local hit = state.explosions[i]
+		local age = frame - hit.frame
+		if age < 9 then
+			local size = impactSize(hit.weaponDefID)
+			local y = getGroundHeight(hit.x, hit.z) + size * 0.6
+			local range = size * 4 * (1 - age / 9)
+			if range > 1 and isSphereInView(hit.x, y, hit.z, range) then
+				count = count + 1
+				gl.Uniform(burstLocations[count], hit.x, y, hit.z, 1 / (range * range))
+				if count == 4 then
+					break
+				end
+			end
+		end
+	end
+	gl.UniformInt(uniforms.burstCount, count)
+end
+
+---@param state PipHistoryView
+local function drawEffects(state)
+	-- Bound the immediate-mode work in large battles. Only visible effects count.
+	local budget = 384
+	for i = state.explosionCount or 0, 1, -1 do
+		local hit = state.explosions[i]
+		local age = (frame - hit.frame) / 24
+		local size = impactSize(hit.weaponDefID)
+		local y = getGroundHeight(hit.x, hit.z) + size * (0.25 + 0.8 * age)
+		if isSphereInView(hit.x, y, hit.z, size) then
+			impact(hit.x, y, hit.z, size * (0.55 + age * 0.75), age)
+			budget = budget - 1
+			if budget <= 0 then
+				return
+			end
+		end
+	end
+	for i = state.beamCount or 0, 1, -1 do
+		local beam = state.beams[i]
+		local w = WeaponDefs[beam.weaponDefID]
+		local style = w and w.visuals
+		local fade = 1 - (frame - beam.frame) / 8
+		if fade > 0 then
+			local y = getGroundHeight(beam.ox, beam.oz) + 32
+			local ty = getGroundHeight(beam.tx, beam.tz) + 10
+			local dx, dz = beam.tx - beam.ox, beam.tz - beam.oz
+			local radius = math.sqrt(dx * dx + dz * dz + (ty - y) ^ 2) * 0.5
+			if isSphereInView((beam.tx + beam.ox) * 0.5, (ty + y) * 0.5, (beam.tz + beam.oz) * 0.5, radius) then
+				gl.Color(
+					style and style.colorR or 1,
+					style and style.colorG or 0.2,
+					style and style.colorB or 0.05,
+					fade
+				)
+				local thickness = math.max(2, math.min(8, style and style.thickness or 3))
+				streak(beam.ox, y, beam.oz, beam.tx, ty, beam.tz, thickness, -1)
+				budget = budget - 1
+				if budget <= 0 then
+					return
+				end
+			end
+		end
+	end
+	for i = 1, state.projectileCount or 0 do
+		local p = state.projectiles[i]
+		local y = getGroundHeight(p.x, p.z) + 16
+		if isSphereInView(p.x, y, p.z, 42) then
+			local trail = math.min(1.5, 40 / math.max(1, math.sqrt(p.dirX ^ 2 + p.dirZ ^ 2)))
+			gl.Color(1, 0.52, 0.16, p.alpha)
+			streak(p.x - p.dirX * trail, y, p.z - p.dirZ * trail, p.x, y, p.z, 2.8, -2)
+			budget = budget - 1
+			if budget <= 0 then
+				return
+			end
+		end
+	end
+end
+
 local function createShader()
 	shader = gl.CreateShader({
 		vertex = [[
 			#version 150 compatibility
 			uniform mat4 viewInv, viewProj;
+			uniform vec4 origin; // model base and height
+			out vec3 relative;
+			out float modelHeight;
 			uniform vec3 sun;
 			uniform float shadowPass;
 			uniform sampler2D terrain;
@@ -119,6 +287,8 @@ local function createShader()
 					gl_Position = viewProj * vec4(pos.x, ground(pos) + 0.6, pos.y, 1.0);
 					return;
 				}
+				relative = (viewInv * eye).xyz - origin.xyz;
+				modelHeight = max(origin.w, 1.0);
 				mat3 toWorld = mat3(viewInv) * gl_NormalMatrix;
 				normal = toWorld * gl_Normal;
 				tangent = toWorld * gl_MultiTexCoord5.xyz;
@@ -139,6 +309,99 @@ local function createShader()
 			in vec3 normal, tangent, toEye;
 			in float occlusion;
 			out vec4 color;
+			uniform vec4 origin;
+
+			// Snowtarn's Ultra material ideas, adapted to BAR's model textures and reflection cube.
+			// https://github.com/snowtarn/bar-web/tree/8ceb8ab/renderer/ts/webgl2/src/shaders
+			uniform sampler2D mapPicture;
+			uniform vec2 mapScale;
+			uniform vec4 condition; // construction, health, recent hit, stable paint seed
+			uniform float gameFrame;
+			uniform vec4 bursts[4]; // world position and inverse squared range
+			uniform int burstCount;
+			in vec3 relative;
+			in float modelHeight;
+
+			float hash(vec2 p) {
+				vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+				q += dot(q, q.yzx + 33.33);
+				return fract((q.x + q.y) * q.z);
+			}
+
+			float patches(vec2 p) {
+				vec2 cell = floor(p);
+				vec2 f = smoothstep(vec2(0.0), vec2(1.0), fract(p));
+				return mix(mix(hash(cell), hash(cell + vec2(1, 0)), f.x),
+					mix(hash(cell + vec2(0, 1)), hash(cell + vec2(1, 1)), f.x), f.y);
+			}
+
+			vec3 shoulder(vec3 rgb) {
+				float peak = max(rgb.r, max(rgb.g, rgb.b));
+				float over = max(0.0, peak - 0.72);
+				return rgb * min(1.0, (0.72 + 0.28 * over / (over + 0.28)) / max(peak, 0.001));
+			}
+
+			// Keep the pattern attached to the paint when the unit moves or the viewer seeks.
+			void weather(inout vec3 base, inout vec3 surface, float painted, vec3 soil, float nearby) {
+				vec2 p = uv * 145.0 + condition.w * vec2(53.0, 31.0);
+				float grain = patches(p * 4.7);
+				float dirt = 0.7 * patches(p) + 0.3 * grain;
+				float exposed = 1.0 - 0.85 * painted;
+				float dust = exp(-max(relative.y, 0.0) / 8.0) * dirt * exposed;
+				base *= 1.0 + exposed * ((condition.w - 0.5) * 0.17 + (grain - 0.5) * 0.13) * nearby;
+				base = mix(base, soil, dust * nearby * 0.65);
+				// A partly built unit normally gains health as it is assembled.
+				float damage = max(0.0, condition.x - condition.y);
+				float burnt = smoothstep(0.86, 1.18, dirt + damage * 0.78) * min(1.0, damage * 4.0);
+				burnt *= nearby * (1.0 - 0.50 * painted);
+				base = mix(base, base * vec3(0.43, 0.32, 0.26), burnt);
+				surface.rg *= 1.0 - burnt;
+				surface.b = mix(surface.b, 0.96, burnt);
+			}
+
+			vec3 illuminate(vec3 base, vec3 surface, vec3 n, vec3 eye, vec3 soil, float ao) {
+				float metal = surface.g;
+				float rough = clamp(surface.b, 0.26, 1.0);
+				float nDotL = max(dot(n, sun), 0.0);
+				float nDotV = clamp(dot(n, eye), 0.001, 1.0);
+				vec3 h = normalize(eye + sun);
+				float nDotH = clamp(dot(n, h), 0.0, 1.0);
+				vec3 f0 = mix(vec3(0.04), base * base, metal);
+				vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(eye, h), 0.0, 1.0), 5.0);
+				// GGX distribution with Schlick visibility.
+				float a2 = rough * rough * rough * rough;
+				float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+				float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+				float visibility = 0.25 / (mix(nDotV, 1.0, k) * mix(nDotL, 1.0, k));
+				vec3 shine = fresnel * min(6.0, a2 * visibility / (d * d));
+				float up = n.y * 0.5 + 0.5;
+				vec3 bounce = mix(vec3(0.46) + soil * 0.75, vec3(0.93, 0.99, 1.12), up);
+				vec3 reflectedDir = reflect(-eye, n);
+				vec3 env = textureLod(environment, reflectedDir, rough * 5.0).rgb;
+				env = mix(env, soil, 0.55 * (1.0 - smoothstep(-0.45, 0.0, reflectedDir.y)));
+				float rim = pow(1.0 - nDotV, 3.0);
+				vec3 indirect = env * (f0 + (1.0 - f0) * rim) * (1.0 - rough * 0.72);
+				vec3 lit = base * (ambient * bounce * ao + sunlight * nDotL * (1.0 - metal * 0.45));
+				lit += shine * specular * nDotL + indirect * ao + base * surface.r;
+				return lit + vec3(0.74, 0.88, 1.0) * rim * up * 0.27;
+			}
+
+			vec3 nanoframe(vec3 lit) {
+				float h = clamp(relative.y / modelHeight, 0.0, 1.0);
+				float progress = condition.x;
+				float beat = 0.5 + 0.5 * sin(gameFrame * 0.15);
+				float scan = 0.5 + 0.5 * cos(relative.y * 1.55 - gameFrame * 0.24);
+				vec3 energy = team.rgb * 0.93 + vec3(0.10, 0.20, 0.23);
+				vec3 cell = relative / 8.0;
+				vec3 pixel = fwidth(cell);
+				vec3 toEdge = abs(fract(cell + 0.5) - 0.5) / max(pixel, vec3(0.001));
+				vec3 lines = (1.0 - smoothstep(vec3(0.0), vec3(1.0), toEdge)) * step(vec3(0.001), pixel);
+				float wire = max(max(lines.x, lines.y), lines.z) * (1.0 - smoothstep(0.4, 1.0, length(pixel)));
+				vec3 grid = energy * (0.25 + 0.32 * scan + 0.15 * beat) + wire * (0.33 + energy * 0.55);
+				float front = progress + 0.018 * sin(relative.x * 0.3 + gameFrame * 0.11);
+				float edge = 1.0 - smoothstep(0.0, 0.055, abs(h - front));
+				return mix(lit, grid, smoothstep(front - 0.07, front + 0.04, h)) + edge * (energy + 0.5);
+			}
 
 			void main() {
 				if (shadowPass < 0.0) {
@@ -163,34 +426,61 @@ local function createShader()
 				}
 
 				vec4 texel = texture(diffuse, uv);
-				vec3 base = mix(texel.rgb, team.rgb, texel.a * team.a);
+				float painted = texel.a * team.a;
+				vec3 base = mix(texel.rgb, team.rgb, painted);
 				vec3 eye = normalize(toEye);
-				float lit = max(dot(n, sun), 0.0);
-				float metal = extra.g;
-				float rough = max(0.25, extra.b);
-				float gloss = pow(max(dot(n, normalize(sun + eye)), 0.0), 6.0 / (rough * rough));
-				float rim = pow(1.0 - clamp(dot(eye, n), 0.0, 1.0), 4.0);
-				vec3 reflectance = mix(vec3(0.065), base, metal);
-				vec3 reflected = textureLod(environment, reflect(-eye, n), rough * 5.0).rgb;
-				vec3 light = ambient * (0.78 + 0.37 * n.y) + sunlight * (lit * 1.15);
-				vec3 rgb = base * light * mix(0.52, 1.0, occlusion);
-				vec3 fresnel = mix(reflectance, vec3(1.0), rim);
-				rgb += reflected * fresnel * (1.0 - 0.7 * rough) * occlusion;
-				rgb += specular * fresnel * gloss * lit * (3.0 - rough);
-				rgb += base * (texel.a * team.a * 0.35);
-				rgb += base * extra.r;
-				float tint = smoothstep(900.0, 3500.0, 1.0 / gl_FragCoord.w);
-				color = vec4(mix(rgb, team.rgb, tint * team.a * 0.55), 1.0);
+				float nearby = 1.0 - smoothstep(900.0, 3500.0, length(toEye));
+				vec3 soil = vec3(0.33, 0.30, 0.26);
+				vec3 surface = extra.rgb;
+				if (team.a > 0.0 && nearby > 0.0) {
+					if (mapScale.x > 0.0) soil = textureLod(mapPicture, origin.xz * mapScale, 2.0).rgb;
+					weather(base, surface, painted, soil, nearby);
+				}
+				// Scenery has no vertex AO encoded in its UVs.
+				float ao = mix(1.0, 0.43 + 0.57 * occlusion, team.a);
+				vec3 rgb = illuminate(base, surface, n, eye, soil, ao);
+				if (team.a > 0.0) {
+					rgb *= 1.0 - 0.29 * exp(-max(relative.y, 0.0) / 4.0);
+					rgb += team.rgb * painted * 0.28;
+					if (condition.x < 1.0) rgb = nanoframe(rgb);
+					rgb += vec3(1.0, 0.49, 0.21) * condition.z * 0.52;
+					rgb = mix(rgb, team.rgb, (1.0 - nearby) * 0.55);
+				}
+				for (int i = 0; i < burstCount; ++i) {
+					vec3 ray = bursts[i].xyz - (origin.xyz + relative);
+					float dist2 = max(dot(ray, ray), 0.01);
+					float falloff = max(0.0, 1.0 - dist2 * bursts[i].w);
+					float facing = max(dot(n, ray) * inversesqrt(dist2), 0.0);
+					rgb += vec3(1.0, 0.46, 0.13) * (0.3 + base) * facing * falloff * falloff;
+				}
+				color = vec4(shoulder(rgb), 1.0);
 			}
 		]],
-		uniformInt = { diffuse = 0, material = 1, normalMap = 2, mask = 3, terrain = 4, environment = 5 },
+		uniformInt = {
+			diffuse = 0,
+			material = 1,
+			normalMap = 2,
+			mask = 3,
+			terrain = 4,
+			environment = 5,
+			mapPicture = 6,
+		},
 	})
 	if not shader or shader == 0 then
 		Spring.Echo(gl.GetShaderLog())
 		shader = nil
 		return false
 	end
+	createEffectShader()
+	for i = 1, 4 do
+		burstLocations[i] = gl.GetUniformLocation(shader, "bursts[" .. (i - 1) .. "]")
+	end
 	for _, name in ipairs({
+		"origin",
+		"condition",
+		"mapScale",
+		"gameFrame",
+		"burstCount",
 		"viewInv",
 		"viewProj",
 		"sun",
@@ -280,6 +570,9 @@ function widget:Shutdown()
 	if shader then
 		gl.DeleteShader(shader)
 	end
+	if effectShader then
+		gl.DeleteShader(effectShader)
+	end
 	close()
 end
 
@@ -351,7 +644,35 @@ end
 ---@field customParams table<string, string>
 
 -- Reuse the visible list for both passes. PIP has no altitude or piece poses.
-local visibleUnits = {}
+---@class (private) RewindModel
+---@field x number
+---@field y number
+---@field z number
+---@field defID integer
+---@field team integer
+---@field angle number
+---@field normalMap string|false
+---@field height number
+---@field seed number
+---@field health number
+---@field build number
+---@field flash number
+---@field tilt number?
+---@field axisX number
+---@field axisZ number
+---@field shadow boolean
+
+local visibleUnits = {} ---@type RewindModel[]
+local modelHeights = {} ---@type table<integer, number>
+local function modelHeight(defID, radius)
+	if not modelHeights[defID] then
+		local bounds = Spring.GetUnitDefDimensions(defID)
+		modelHeights[defID] = math.max(1, bounds and bounds.maxy or radius)
+	end
+	return modelHeights[defID]
+end
+
+---@param state PipHistoryView
 local function collectUnits(state)
 	local cx, cy, cz = Spring.GetCameraPosition()
 	local count, castShadows = 0, false
@@ -369,11 +690,17 @@ local function collectUnits(state)
 			if isSphereInView(x, y, z, def.radius) then
 				count = count + 1
 				local unit = visibleUnits[count] or {}
+				---@cast unit RewindModel
 				visibleUnits[count] = unit
 				unit.x, unit.y, unit.z = x, y, z
 				unit.defID, unit.team = defID, state.outTeam[i]
 				unit.angle = math.deg(math.atan2(state.uVX[id], state.uVZ[id]))
 				unit.normalMap = def.customParams.normaltex or false
+				unit.height = modelHeight(defID, def.radius)
+				unit.seed = (id * 0.61803398875) % 1
+				unit.health = (state.outHealth and state.outHealth[i] or 100) * 0.01
+				unit.build = state.outBuild and state.outBuild[i] or 1
+				unit.flash = state.flashes and state.flashes[id] or 0
 				unit.tilt = nil
 				if not (def.canFly or def.floatOnWater or def.isBuilding) then
 					local nx, ny, nz = Spring.GetGroundNormal(x, z)
@@ -391,9 +718,10 @@ local function collectUnits(state)
 end
 
 local function drawModels(count, shadows)
-	local currentNormal
+	local currentNormal ---@type string|false|nil
 	for i = 1, count do
 		local unit = visibleUnits[i]
+		---@cast unit -nil
 		if not shadows or unit.shadow then
 			gl.PushMatrix()
 			gl.Translate(unit.x, unit.y, unit.z)
@@ -402,6 +730,8 @@ local function drawModels(count, shadows)
 			end
 			gl.Rotate(unit.angle, 0, 1, 0)
 			if not shadows then
+				gl.Uniform(uniforms.origin, unit.x, unit.y, unit.z, unit.height)
+				gl.Uniform(uniforms.condition, unit.build, unit.health, unit.flash, unit.seed)
 				local r, g, b = Spring.GetTeamColor(unit.team)
 				gl.Uniform(uniforms.team, r or 1, g or 1, b or 1, 1)
 				if currentNormal ~= unit.normalMap then
@@ -456,9 +786,6 @@ end
 ---@param program integer
 local function drawScene(state, program)
 	local count, castShadows = collectUnits(state)
-	if count == 0 and not state.CollectFeatures then
-		return
-	end
 	gl.Blending(false)
 	gl.Culling(false)
 	gl.UseShader(program)
@@ -474,13 +801,30 @@ local function drawScene(state, program)
 	gl.Uniform(uniforms.sunlight, gl.GetSun("diffuse", "unit"))
 	gl.Uniform(uniforms.specular, gl.GetSun("specular", "unit"))
 	gl.Texture(5, "$reflection")
+	gl.Uniform(uniforms.gameFrame, frame)
+	lightImpacts(state)
+	if gl.Texture(6, "$minimap") then
+		gl.Uniform(uniforms.mapScale, 1 / Game.mapSizeX, 1 / Game.mapSizeZ)
+	else
+		gl.Uniform(uniforms.mapScale, 0, 0)
+	end
 	gl.DepthTest(GL.LEQUAL)
 	gl.DepthMask(true)
 	if state.CollectFeatures then
 		drawFeatures(state)
 	end
 	drawModels(count, false)
+	if effectShader and ((state.explosionCount or 0) + (state.beamCount or 0) + (state.projectileCount or 0) > 0) then
+		gl.DepthMask(false)
+		gl.Blending(GL.ONE, GL.ONE_MINUS_SRC_ALPHA)
+		gl.UseShader(effectShader)
+		gl.BeginEnd(GL.QUADS, drawEffects, state)
+		gl.MultiTexCoord(1, 0, 0, 0)
+		gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
+		gl.Color(1, 1, 1, 1)
+	end
 	gl.UseShader(0)
+	gl.Texture(6, false)
 	gl.Texture(5, false)
 	gl.Texture(2, false)
 	gl.Culling(false)
@@ -500,6 +844,12 @@ function widget:DrawPreDecals()
 		if not view:Materialize(frame) then
 			close()
 			return
+		end
+		if type(view.CollectEvents) == "function" then
+			view:CollectEvents(frame, 24, 10, 0)
+		end
+		if type(view.CollectProjectiles) == "function" then
+			view:CollectProjectiles(frame)
 		end
 	end
 	scene = scene or gl.CreateTexture(width, height, { min_filter = GL.NEAREST, mag_filter = GL.NEAREST })

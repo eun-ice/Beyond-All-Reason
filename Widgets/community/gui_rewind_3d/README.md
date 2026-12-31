@@ -14,10 +14,16 @@ Copy the entire `gui_rewind_3d` folder into your BAR data directory under `LuaUI
 
 ## Graphics
 
-Version 0.2 draws the recorded positions with map lighting, material and normal maps, reflections and soft projected shadows. Ground vehicles follow the current slope. Distant models skip the extra shadow pass and use stronger team colors.
+3D Rewind runs as a standalone LuaUI widget on stock Recoil. It uses the game's own model textures, normal maps, reflections and map lighting. The viewer hides current ground shadows while open and projects shadows from the recorded units. It draws trees and wrecks from the PIP feature history when available.
 
-During rewind, the viewer hides current ground shadows and draws the shadows of recorded units. When PIP has a history of trees and wrecks, the viewer shows them at the selected time.
+Version 0.3 adapts rendering techniques from [Snowtarn's bar-web renderer](https://github.com/snowtarn/bar-web/tree/8ceb8ab7e9611606a79d4f70369789c431664a6e/renderer/ts/webgl2/src/shaders) (GPL-2.0-or-later). Metal highlights, tinted ground light, dust and variations in the paint make the models easier to read. Team colors remain visible at a distance.
+
+- A grid in the team color displays the unfinished part of a building or unit. The grid recedes as construction progresses.
+- Scorch marks follow recorded health. A short flash highlights recent hits.
+- Recorded impacts light nearby surfaces. Heavy beams and longer projectile flights leave visible streaks when PIP recorded them.
+
+All of these effects use the selected game frame, so pausing and seeking work in either direction. The widget draws up to 384 visible weapon effects and four local impact lights per frame. Distant models skip the extra shadow pass.
 
 ## Limitations
 
-Only recorded history is available. Model orientation and flight height are approximate. The history does not record turret poses, animations or weapon effects. Terrain, HUD and sound reflect the current game. The simulation or replay continues unless paused separately.
+Only recorded history is available. PIP stores selected weapon events and horizontal positions. Projectile altitude, beam endpoints, model orientation and flight height are approximate. The viewer cannot reproduce every shot, leg movement or turret pose. Terrain, HUD and sound reflect the current game. The simulation or replay continues unless paused separately.
