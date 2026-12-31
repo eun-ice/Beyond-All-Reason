@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.4.0",
+		version = "0.5.1",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -95,13 +95,185 @@ local function releaseTexture()
 	end
 end
 
+---@class (private) RewindMessage
+---@field frame number
+---@field name string
+---@field text string
+---@field spec boolean
+
+---@class (private) RewindChat
+---@field owner table?
+---@field hidden table?
+---@field store PipHistoryStore?
+---@field latest number?
+---@field lastLine integer?
+---@field lastFrame number?
+---@field messages RewindMessage[]
+---@field pending RewindMessage[]
+---@field index integer
+---@field capacity integer
+
+---@type RewindChat
+local chat = { messages = {}, pending = {}, index = 0, capacity = 512 }
+local processorID = "gui_rewind_3d"
+
+local function restoreChat()
+	local owner = chat.hidden
+	chat.hidden = nil
+	if owner and owner == WG.chat and owner.getHide() then
+		owner.setHide(false)
+	end
+end
+
+---@class (private) RewindHud
+---@field bar table?
+---@field presented boolean?
+---@field bars boolean?
+---@field indicators boolean?
+---@field store PipHistoryStore?
+---@field source PipHistoryView?
+---@field frame number?
+---@field generation number?
+---@field last number?
+---@field sides table?
+---@field byTeam table?
+---@field samples table
+---@field totals table?
+---@field definitions table
+
+---@type RewindHud
+local hud = { samples = {}, definitions = {} }
+
+local function restoreTopbar()
+	local bar = hud.bar
+	if bar and bar == WG.topbar then
+		if hud.bars and bar.setResourceBarsVisible and not bar.getResourceBarsVisible() then
+			bar.setResourceBarsVisible(true)
+		end
+		if hud.indicators and bar.setIndicatorsVisible and not bar.getIndicatorsVisible() then
+			bar.setIndicatorsVisible(true)
+		end
+	end
+	hud.bar, hud.bars, hud.indicators = nil, nil, nil
+end
+
+local function useTopbar()
+	if not view or type(view.ResourcesAt) ~= "function" then
+		return
+	end
+	local bar = WG.topbar
+	if bar == hud.bar then
+		return
+	end
+	restoreTopbar()
+	if bar and bar.GetPosition then
+		hud.bar = bar
+		if bar.getResourceBarsVisible and bar.setResourceBarsVisible and bar.getResourceBarsVisible() then
+			hud.bars = true
+			bar.setResourceBarsVisible(false)
+		end
+		if bar.getIndicatorsVisible and bar.setIndicatorsVisible and bar.getIndicatorsVisible() then
+			hud.indicators = true
+			bar.setIndicatorsVisible(false)
+		end
+	end
+end
+
+local function fullView()
+	local spec, full = Spring.GetSpectatingState()
+	return (spec or replay) and full
+end
+
+-- Only PIP 0 is the minimap. A different PIP may be feeding the shared log.
+local minimap
+
+local function syncMinimap()
+	local pip = WG.pip0
+	if
+		not (
+			pip
+			and pip.historyGetState
+			and pip.historyGetView
+			and pip.historyGetLayout
+			and pip.historySeek
+			and pip.historyPlay
+			and pip.historyExit
+			and pip.historyShowStrip
+			and pip.getHistoryEnabled
+			and pip.getHistoryEnabled()
+		) or (pip.IsMinimized and pip.IsMinimized())
+	then
+		return
+	end
+	local mapView = pip.historyGetView()
+	if not mapView or not view or mapView.store ~= view.store or view.store ~= WG.pipHistoryStore or not fullView() then
+		return
+	end
+	local active, position, playing = pip.historyGetState()
+	if not minimap or minimap.owner ~= pip then
+		local layout = pip.historyGetLayout()
+		minimap = {
+			owner = pip,
+			previous = active and position,
+			playing = playing,
+			shown = active or (layout and layout.visible),
+		}
+	end
+	-- PIP treats the last frame as live. Seeking there repeatedly clears its trails.
+	if frame >= Spring.GetGameFrame() - 1 then
+		if active then
+			pip.historyExit()
+		end
+		return
+	end
+	if not active or position ~= frame then
+		pip.historySeek(frame)
+	end
+	-- Entering PIP history starts its own clock. Only the 3D timeline should advance.
+	if not active or playing then
+		pip.historyPlay(false)
+	end
+end
+
+local function restoreMinimap()
+	local saved = minimap
+	minimap = nil
+	if not saved or saved.owner ~= WG.pip0 then
+		return
+	end
+	local pip = saved.owner
+	local mapView = pip.historyGetView()
+	if not mapView or not view or mapView.store ~= view.store then
+		return
+	end
+	if
+		saved.previous
+		and fullView()
+		and pip.getHistoryEnabled()
+		and view.store == WG.pipHistoryStore
+		and not (pip.IsMinimized and pip.IsMinimized())
+	then
+		pip.historySeek(saved.previous)
+		pip.historyPlay(saved.playing)
+	elseif pip.historyGetState() then
+		pip.historyExit()
+	end
+	if not saved.shown then
+		pip.historyShowStrip(false)
+	end
+end
+
 local function close()
+	restoreMinimap()
+	restoreTopbar()
+	restoreChat()
 	-- Leave any lighting changes made by the map or the user intact.
 	if shadowDensity and gl.GetSun("shadowDensity", "ground") == 0 then
 		Spring.SetSunLighting({ groundShadowDensity = shadowDensity })
 	end
 	shadowDensity = nil
 	view = nil
+	hud.source, hud.totals, hud.frame, hud.presented = nil, nil, nil, false
 	dragging = false
 	releaseTexture()
 end
@@ -115,9 +287,177 @@ end
 
 widget.ViewResize = resize
 
-local function fullView()
-	local spec, full = Spring.GetSpectatingState()
-	return (spec or replay) and full
+-- Resource shares reach processors before Chat translates them.
+local function formatTransfer(text)
+	local key, amount, recipient, received =
+		text:match("^ui%.playersList%.chat%.(give%a+_taxed):amount=(%d+):name=([^:]+):amount2=(%d+)$")
+	if not key then
+		key, amount, recipient = text:match("^ui%.playersList%.chat%.(give%a+):amount=(%d+):name=([^:]+)$")
+	end
+	if key ~= "giveMetal" and key ~= "giveEnergy" and key ~= "giveMetal_taxed" and key ~= "giveEnergy_taxed" then
+		return
+	end
+	for _, id in ipairs(Spring.GetPlayerList() or {}) do
+		if Spring.GetPlayerInfo(id, false) == recipient then
+			local names = WG.playernames
+			local display = names and names.getPlayername and names.getPlayername(id) or recipient
+			return BAR.I18N("ui.playersList.chat." .. key, { amount = amount, name = display, amount2 = received })
+		end
+	end
+end
+
+-- Chat has filtered and colored the message but has yet to tag its channel.
+local function observeChat(f, kind, name, display, text, original, ignored)
+	if f == chat.lastFrame and original and chat.lastLine and original <= chat.lastLine then
+		return text
+	end
+	if original and f == Spring.GetGameFrame() then
+		chat.lastFrame, chat.lastLine = f, original
+		if ignored or not name or not text or not display or not fullView() then
+			return text
+		end
+		-- Chat's line kinds are player, spectator, map point and unit share.
+		local body = text
+		if kind == 1 and text:sub(5, 6) == "> " then
+			local transfer = formatTransfer(text:sub(7))
+			body = transfer and ("\255\228\235\241" .. transfer)
+		end
+		if body and (kind == 1 or kind == 2 or kind == 3 or kind == 5) then
+			chat.pending[#chat.pending + 1] = {
+				frame = f,
+				name = name,
+				spec = kind == 2,
+				text = display .. (kind == 3 and "  *  " or "  ") .. body,
+			}
+		end
+	end
+	return text
+end
+
+-- Chat runs first (lower layer). Only keep its formatted output from this
+-- delivery. A chat redraw can also run processors on old lines.
+function widget:AddConsoleLine(lines)
+	if #chat.pending == 0 then
+		return
+	end
+	if not lines:find("Private: ", 1, true) then
+		for i = 1, #chat.pending do
+			local entry = chat.pending[i]
+			---@cast entry -nil
+			if lines:find(entry.name, 1, true) then
+				chat.index = chat.index % chat.capacity + 1
+				chat.messages[chat.index] = entry
+			end
+		end
+	end
+	chat.pending = {}
+end
+
+local function disconnectChat()
+	restoreChat()
+	if chat.owner then
+		chat.owner.removeChatProcessor(processorID)
+	end
+	chat.owner, chat.store, chat.latest = nil, nil, nil
+	chat.pending, chat.messages, chat.index = {}, {}, 0
+	chat.lastFrame, chat.lastLine = nil, nil
+end
+
+local function updateChat()
+	if #chat.pending > 0 then
+		chat.pending = {}
+	end
+	local owner = WG.chat
+	local store = WG.pipHistoryStore
+	if not (owner and owner.addChatProcessor and owner.removeChatProcessor and store and fullView()) then
+		if chat.owner then
+			disconnectChat()
+		end
+		return
+	end
+	local f = Spring.GetGameFrame()
+	if owner ~= chat.owner or store ~= chat.store or not chat.latest or f < chat.latest then
+		disconnectChat()
+		owner.addChatProcessor(processorID, observeChat)
+		chat.owner, chat.store = owner, store
+	end
+	chat.latest = f
+end
+
+-- The Spectator HUD compares exactly two alliances, ordered by their spawn positions.
+local function alliances()
+	if hud.sides then
+		return hud.sides
+	end
+	local sides, byTeam = {}, {}
+	local _, yaw = Spring.GetCameraRotation()
+	for _, ally in ipairs(Spring.GetAllyTeamList()) do
+		local teams = Spring.GetTeamList(ally)
+		if teams and teams[1] and teams[1] ~= gaiaTeam then
+			local position = 0 ---@type number
+			for _, team in ipairs(teams) do
+				local x, _, z = Spring.GetTeamStartPosition(team)
+				position = position + (x or 0) * math.cos(yaw) + (z or 0) * math.sin(yaw)
+			end
+			sides[#sides + 1] = { teams = teams, position = position / #teams }
+		end
+	end
+	if #sides ~= 2 then
+		return
+	end
+	if sides[1].position > sides[2].position then
+		sides[1], sides[2] = sides[2], sides[1]
+	end
+	for i, side in ipairs(sides) do
+		for _, team in ipairs(side.teams) do
+			byTeam[team] = i
+		end
+	end
+	hud.sides, hud.byTeam = sides, byTeam
+	return sides
+end
+
+local function clearStats()
+	hud.source = nil
+	hud.samples, hud.sides, hud.byTeam = {}, nil, nil
+	hud.store, hud.last, hud.frame, hud.totals = nil, nil, nil, nil
+end
+
+-- Keep only alliance sums. PIP records rates and storage but no cumulative totals.
+local function sampleStats(f)
+	if
+		not WG.spectator_hud
+		or not WG.spectator_hud.getConfig
+		or not fullView()
+		or not WG.pipHistoryStore
+		or not Spring.GetTeamDamageStats
+	then
+		return
+	end
+	if hud.store ~= WG.pipHistoryStore or (hud.last and f <= hud.last) then
+		clearStats()
+	end
+	local sides = alliances()
+	if not sides then
+		return
+	end
+	local sample = {}
+	for i, side in ipairs(sides) do
+		local mp, ep, me, ee, damage = 0, 0, 0, 0, 0 ---@type number,number,number,number,number
+		for _, team in ipairs(side.teams) do
+			local _, metal, excessMetal = Spring.GetTeamResourceStats(team, "metal")
+			local _, energy, excessEnergy = Spring.GetTeamResourceStats(team, "energy")
+			local dealt = Spring.GetTeamDamageStats(team)
+			if not metal or not energy or not dealt then
+				return
+			end
+			mp, ep, me, ee, damage = mp + metal, ep + energy, me + excessMetal, ee + excessEnergy, damage + dealt
+		end
+		sample[i] =
+			{ metalProduced = mp, energyProduced = ep, metalExcess = me, energyExcess = ee, damageDealt = damage }
+	end
+	hud.store, hud.last = WG.pipHistoryStore, f
+	hud.samples[f] = sample
 end
 
 local uniforms = {}
@@ -788,7 +1128,7 @@ local function selectUnits(store)
 	for i = 1, store.liveCount do
 		local id = store.liveList[i]
 		local defID = store.tDef[id]
-		local def = UnitDefs[defID]
+		local def = UnitDefs[defID] ---@type RewindUnitDef?
 		local x, z = xs[id], zs[id]
 		if def and def.customParams.shield_radius then
 			generators[id] = defID
@@ -815,6 +1155,9 @@ function widget:UnitCreated(id)
 end
 
 function widget:GameFrame(f)
+	if f % fps == 0 then
+		sampleStats(f)
+	end
 	if f % poseStep ~= 0 then
 		return
 	end
@@ -1013,6 +1356,8 @@ local function toggle()
 	frame = math.max(first, last - 10 * fps)
 	rate = 0
 	view = history.newView(store)
+	syncMinimap()
+	useTopbar()
 	-- Terrain already contains shadows from the live frame when DrawPreDecals runs.
 	shadowDensity = gl.GetSun("shadowDensity", "ground")
 	if shadowDensity then
@@ -1023,6 +1368,7 @@ end
 
 function widget:Initialize()
 	resize()
+	updateChat()
 	widgetHandler:AddAction("rewind3d", toggle, nil, "tp")
 end
 
@@ -1031,6 +1377,7 @@ function widget:LanguageChanged()
 end
 
 function widget:Shutdown()
+	disconnectChat()
 	for _, model in pairs(models) do
 		if model then
 			deletePieces(model.lists)
@@ -1057,6 +1404,13 @@ function widget:Shutdown()
 end
 
 function widget:Update(dt)
+	updateChat()
+	if
+		hud.store
+		and (hud.store ~= WG.pipHistoryStore or not fullView() or (hud.last and Spring.GetGameFrame() < hud.last))
+	then
+		clearStats()
+	end
 	if poseStore and not fullView() then
 		clearPoses()
 	end
@@ -1068,8 +1422,10 @@ function widget:Update(dt)
 		close()
 		return
 	end
+	useTopbar()
 	first, last = startFrame, endFrame
 	frame = math.max(first, math.min(last, frame + rate * dt * fps))
+	syncMinimap()
 	if (frame == first and rate < 0) or (frame == last and rate > 0) then
 		rate = 0
 	end
@@ -1119,6 +1475,8 @@ local function drawFeatures(state)
 end
 
 ---@class (private) RewindUnitDef
+---@field speed number
+---@field canAttack boolean
 ---@field canFly boolean
 ---@field floatOnWater boolean
 ---@field wantedHeight number
@@ -1236,7 +1594,8 @@ local function addIcon(unit, id, def, distanceSq)
 		if info and info.atlasTexCoords then
 			local uv = info.atlasTexCoords
 			local atlas = uv.atlasIndex == 1 and "$icons1" or "$icons"
-			if gl.TextureInfo(atlas) then
+			local texture = gl.TextureInfo(atlas) ---@type table?
+			if texture then
 				data = {
 					atlas = atlas,
 					atlasTexCoords = uv,
@@ -1536,8 +1895,10 @@ local function drawStatus(count)
 	gl.DepthMask(false)
 	gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
 	if shieldCount > 0 then
-		sphereList = sphereList or gl.CreateList(sphere)
-		if sphereList then
+		sphereList = sphereList or (
+				gl.CreateList(sphere) --[[@as integer?]]
+			)
+		if sphereList and sphereList ~= 0 then
 			for i = 1, shieldCount do
 				local s = shields[i]
 				---@cast s -nil
@@ -1803,6 +2164,286 @@ local function clockText(f)
 	return string.format("%02d:%02d", math.floor(seconds / 60), seconds % 60)
 end
 
+local function drawChat()
+	local owner = chat.owner
+	if not (owner and owner == WG.chat and owner.getHide and owner.setHide and WG.fonts and WG.fonts.getFont) then
+		return
+	end
+	if owner.getHide() or (owner.isInputActive and owner.isInputActive()) then
+		return
+	end
+	local font = WG.fonts.getFont()
+	if not font then
+		return
+	end
+	local limit = math.min(6, owner.getMaxLines and owner.getMaxLines() or 5)
+	local hideSpec = Spring.GetConfigInt("HideSpecChat", 0) == 1 and Spring.GetConfigInt("HideSpecChatPlayer", 1) == 0
+	local size = 15 * scale * (owner.getFontsize and owner.getFontsize() or 1)
+	local row = size * 1.36
+	local x, y = width * 0.29, height - 66 * scale
+	local maxWidth = width * 0.46
+	local shown = {} ---@type {stamp: string, text: string, rows: integer}[]
+	for i = 0, #chat.messages - 1 do
+		local item = chat.messages[(chat.index - i - 1) % chat.capacity + 1]
+		---@cast item RewindMessage
+		if limit <= 0 or item.frame < frame - 40 * fps then
+			break
+		end
+		if
+			item.frame <= frame
+			and not (hideSpec and item.spec)
+			and not (WG.ignoredAccounts and WG.ignoredAccounts[item.name])
+		then
+			local text, rows = font:WrapText(item.text, maxWidth, limit * row, size)
+			rows = math.min(limit, math.max(1, rows))
+			shown[#shown + 1] = { stamp = clockText(item.frame), text = text, rows = rows }
+			limit = limit - rows
+		end
+	end
+	if #shown > 0 then
+		font:Begin()
+		for i = #shown, 1, -1 do
+			local line = shown[i]
+			---@cast line -nil
+			font:SetTextColor(0.55, 0.90, 0.85, 1)
+			font:Print(line.stamp, x, y, size * 0.84, "o")
+			font:SetTextColor(1, 1, 1, 1)
+			font:Print(line.text, x + size * 3.2, y, size, "o")
+			y = y - line.rows * row
+		end
+		font:End()
+	end
+	-- Hide only during the native chat draw. Its setting is saved on LuaUI reload.
+	chat.hidden = owner
+	owner.setHide(true)
+end
+
+-- Names and presets from gui_spectator_hud.lua. The HUD has no historical data input.
+local metrics = {
+	{ "metalIncome", "M/s", 1 },
+	{ "energyIncome", "E/s", 1 },
+	{ "buildPower", "BP", 3 },
+	{ "metalProduced", "MP", 1 },
+	{ "energyProduced", "EP", 1 },
+	{ "metalExcess", "ME", 3 },
+	{ "energyExcess", "EE", 3 },
+	{ "armyValue", "AV", 1 },
+	{ "defenseValue", "DV", 2 },
+	{ "economyValue", "EV", 3 },
+	{ "damageDealt", "Dmg", 2 },
+}
+
+local function unitValues(id)
+	local values = hud.definitions[id]
+	if not values then
+		local def = UnitDefs[id]
+		if not def then
+			return
+		end
+		local group = def.customParams.unitgroup
+		local armed = def.weapons and #def.weapons > 0
+		local mobile = (def.speed or 0) > 0
+		values = {
+			build = def.canAssist and def.buildSpeed or 0,
+			army = armed and mobile and not def.customParams.iscommander and def.metalCost or 0,
+			defense = armed and not mobile and def.metalCost or 0,
+			economy = (group == "metal" or group == "energy") and def.metalCost or 0,
+		}
+		hud.definitions[id] = values
+	end
+	return values
+end
+
+---@param state PipHistoryView
+local function totalsAt(state, sides)
+	if hud.totals and hud.frame == frame and hud.generation == state.generation and hud.source == state then
+		return hud.totals
+	end
+	local sample = hud.store == state.store and hud.samples[math.floor(frame / fps) * fps]
+	local totals = {}
+	local resources = {}
+	for i, side in ipairs(sides) do
+		local sum = { buildPower = 0, armyValue = 0, defenseValue = 0, economyValue = 0 }
+		for key, value in pairs(sample and sample[i] or {}) do
+			sum[key] = value
+		end
+		local metal, energy = 0, 0 ---@type number,number
+		local recorded = false
+		for _, team in ipairs(side.teams) do
+			local r = state:ResourcesAt(team, frame, resources)
+			if r then
+				recorded = true
+				metal, energy = metal + r[4], energy + r[9]
+			end
+		end
+		if recorded then
+			sum.metalIncome, sum.energyIncome = metal, energy
+		end
+		totals[i] = sum
+	end
+	-- Count finished units across the whole map, including units represented by icons.
+	local byTeam = hud.byTeam
+	---@cast byTeam -nil
+	for i = 1, state.outCount do
+		local sum = totals[byTeam[state.outTeam[i]]]
+		if sum and (state.outBuild[i] or 1) >= 1 then
+			local values = unitValues(state.outDef[i])
+			if values then
+				sum.buildPower = sum.buildPower + values.build
+				sum.armyValue = sum.armyValue + values.army
+				sum.defenseValue = sum.defenseValue + values.defense
+				sum.economyValue = sum.economyValue + values.economy
+			end
+		end
+	end
+	hud.frame, hud.generation, hud.source, hud.totals = frame, state.generation, state, totals
+	return totals
+end
+
+local siOptions = {}
+local function numberText(value)
+	if not value then
+		return "–"
+	end
+	if value >= 1000 then
+		return string.formatSI(value, siOptions)
+	end
+	return tostring(math.floor(value + 0.5))
+end
+
+local function drawResource(x, y, w, h, resource, r, offset)
+	local energy = offset > 0
+	gl.Color(0.026, 0.048, 0.06, 0.96)
+	gl.Rect(x, y, x + w, y + h)
+	gl.Color(1, 1, 1, 1)
+	gl.Texture("LuaUI/Images/" .. resource .. ".png")
+	gl.TexRect(x + h * 0.12, y + h * 0.14, x + h * 0.84, y + h * 0.86)
+	gl.Texture(false)
+	if not r then
+		gl.Text("–", x + w * 0.55, y + h * 0.36, h * 0.4, "co")
+		return
+	end
+	local amount, capacity, pull, income = r[offset + 1], r[offset + 2], r[offset + 3], r[offset + 4]
+	local start, finish = x + w * 0.32, x + w * 0.96
+	local fill = math.max(0.0, math.min(1.0, amount / math.max(1.0, capacity)))
+	gl.Color(0.25, 0.3, 0.34, 1)
+	gl.Rect(start, y + 0.16 * h, finish, y + 0.34 * h)
+	gl.Color(1, energy and 0.9 or 1, energy and 0.3 or 1, 1)
+	gl.Rect(start, y + 0.16 * h, start + (finish - start) * fill, y + 0.34 * h)
+	gl.Text(numberText(amount), (start + finish) * 0.5, y + h * 0.51, h * 0.39, "co")
+	gl.Color(0.76, 0.81, 0.86, 1)
+	gl.Text(numberText(capacity), finish, y + h * 0.52, h * 0.31, "ro")
+	gl.Color(1, 0.44, 0.38, 1)
+	gl.Text((pull > 0 and "-" or "") .. numberText(pull), start - 0.09 * h, y + h * 0.59, h * 0.31, "ro")
+	gl.Color(0.55, 1, 0.58, 1)
+	gl.Text((income > 0 and "+" or "") .. numberText(income), start - 0.09 * h, y + h * 0.16, h * 0.31, "ro")
+	local share = start + (finish - start) * r[offset + 5]
+	gl.Color(1, 0.25, 0.2, 1)
+	gl.Rect(share - 1, y + 0.11 * h, share + 1, y + 0.39 * h)
+end
+
+local function drawRow(x, y, w, h, titleText, a, b, leftColor, rightColor)
+	local lead, fraction = "–", 0.5
+	if a and b then
+		local low, high = math.min(a, b), math.max(a, b)
+		local delta = low > 0 and math.floor(100 * (high - low) / low) or 0
+		lead = high > 0 and low == 0 and "∞" or (delta > 999 and "999+%" or delta .. "%")
+		fraction = high > 0 and a / (a + b) or 0.5
+	end
+	local from, length = x + 0.18 * w, w * 0.8
+	local mid = from + fraction * length
+	gl.Color(0.035, 0.065, 0.085, 1)
+	gl.Rect(x, y, x + w, y + h)
+	gl.Color(0.085, 0.12, 0.14, 1)
+	gl.Rect(x, y, x + w, y + 1)
+	gl.Color(leftColor[1] * 0.65, leftColor[2] * 0.65, leftColor[3] * 0.65, 1)
+	gl.Rect(from, y + h * 0.07, mid, y + h * 0.93)
+	gl.Color(rightColor[1] * 0.65, rightColor[2] * 0.65, rightColor[3] * 0.65, 1)
+	gl.Rect(mid, y + h * 0.07, from + length, y + h * 0.93)
+	gl.Color(0.8, 0.88, 0.95, 0.65)
+	gl.Rect(mid - 0.5, y + h * 0.07, mid + 0.5, y + h * 0.93)
+	gl.Color(0.02, 0.03, 0.04, 0.82)
+	gl.Rect(from + length * 0.36, y + h * 0.07, from + length * 0.64, y + h * 0.93)
+	gl.Color(1, 1, 1, 1)
+	local baseline = y + h * 0.32
+	gl.Text(titleText, x + 0.09 * w, baseline, h * 0.46, "co")
+	gl.Text(numberText(a), from + length * 0.17, baseline, h * 0.51, "co")
+	gl.Text(lead, from + length * 0.5, baseline, h * 0.44, "co")
+	gl.Text(numberText(b), from + length * 0.83, baseline, h * 0.51, "co")
+end
+
+---@param state PipHistoryView
+local function drawHud(state)
+	local topbar = hud.bar
+	local area = topbar and topbar.GetPosition and topbar.GetPosition()
+	if topbar and hud.bars and area then
+		local margin = WG.FlowUI and WG.FlowUI.elementMargin or 0
+		local skew = topbar.GetSkewConfig and topbar.GetSkewConfig()
+		local h = area[4] - area[2]
+		local x = area[1] - margin - (skew and skew.useSkew and math.floor(skew.skewTan * h) or 0)
+		local w = math.floor((area[3] - x) / 4.4)
+		local r = state:ResourcesAt(Spring.GetLocalTeamID(), frame, {})
+		drawResource(x, area[2], w, h, "metal", r, 0)
+		drawResource(x + w + margin, area[2], w, h, "energy", r, 5)
+		gl.Color(1, 1, 1, 1)
+	end
+
+	local spec = WG.spectator_hud
+	if not (spec and spec.getConfig and spec.getWidgetSize) then
+		return
+	end
+	local sides = alliances()
+	if not sides then
+		return
+	end
+	local preset = spec.getConfig()
+	local rows = {}
+	for _, metric in ipairs(metrics) do
+		if
+			(preset == 4 and spec.getMetricEnabled and spec.getMetricEnabled(metric[1]))
+			or (preset < 4 and preset >= metric[3])
+		then
+			rows[#rows + 1] = metric
+		end
+	end
+	if #rows == 0 then
+		return
+	end
+	-- Match the native panel's footprint beneath the menu, including its half-screen cap.
+	local buttons = WG.topbar and WG.topbar.GetButtonsPosition and WG.topbar.GetButtonsPosition()
+	local top = buttons and buttons[2] or area and area[2] or height
+	local uiScale = Spring.GetConfigFloat("ui_scale", 1) * spec.getWidgetSize() * width / 3840
+	local h = math.floor(math.min(math.floor(80 * #rows * uiScale), height / 2) / #rows)
+	local w = math.floor(768 * (h / 80))
+	local totals = totalsAt(state, sides)
+	local a, b = totals[1], totals[2]
+	---@cast a -nil
+	---@cast b -nil
+	local leftColor = { Spring.GetTeamColor(sides[1].teams[1]) }
+	local rightColor = { Spring.GetTeamColor(sides[2].teams[1]) }
+	for i, metric in ipairs(rows) do
+		drawRow(width - w, top - h * i, w, h, metric[2], a[metric[1]], b[metric[1]], leftColor, rightColor)
+	end
+end
+
+function widget:DrawScreenPost()
+	restoreChat()
+	if not hud.presented then
+		return
+	end
+	hud.presented = false
+	if
+		view
+		and captured
+		and visible()
+		and fullView()
+		and view.store == WG.pipHistoryStore
+		and type(view.ResourcesAt) == "function"
+	then
+		drawHud(view)
+	end
+end
+
 local function target(x, y)
 	if not visible() then
 		return
@@ -1901,6 +2542,10 @@ end
 
 function widget:DrawScreen()
 	presentScene()
+	if view and captured and visible() and fullView() and view.store == WG.pipHistoryStore then
+		hud.presented = true
+		drawChat()
+	end
 	if not visible() then
 		return
 	end
@@ -1927,6 +2572,7 @@ end
 local function seek(x)
 	local fraction = ((x - left) / scale - trackLeft) / (trackRight - trackLeft)
 	frame = first + math.min(1, math.max(0, fraction)) * (last - first)
+	syncMinimap()
 end
 
 function widget:MousePress(x, y, button)

@@ -8,6 +8,8 @@ Enable the Picture-in-Picture minimap and its history, switch to full spectator 
 
 The viewer opens paused about ten seconds before the latest recorded position. Drag the timeline to seek or use the buttons to play backwards, pause and play forwards. Move the camera as usual. **Esc**, **Exit** or the shortcut returns you to the current view.
 
+The PIP minimap follows the 3D timeline, including pause and reverse playback. PIP opens its own history strip automatically. Use the **3D Rewind** controls while the viewer is open. On exit, the minimap returns to live or resumes its previous history position. Other PIP windows keep their own timelines.
+
 ## Manual test installation
 
 Copy the entire `gui_rewind_3d` folder into your BAR data directory under `LuaUI/Widgets/`. Keep the manifest and translations next to the Lua file. Reload LuaUI or restart the match. **3D Rewind** replaces the older **Replay Rewind 3D** prototype automatically on BAR versions that support widget replacement. If both controls appear, disable **Replay Rewind 3D** manually.
@@ -36,6 +38,14 @@ The widget samples every three game frames and interpolates between poses. It ke
 
 The viewer captures the ground before live impact marks appear. With a fixed camera it reuses the terrain image, depth and heights while you scrub, even when the game continues. Moving or zooming the camera refreshes the terrain from the running game. PIP has no historical terrain mesh, so deformations that already exist when the ground is captured can still be visible.
 
+## Chat and spectator displays
+
+Version 0.5 shows the watched team's recorded metal and energy, including storage, demand, income and sharing thresholds. Switch the watched team to see its readings at the same time. The viewer hides live wind and commander indicators until you exit.
+
+With Spectator HUD enabled in a two-sided match, the comparison on the right follows the timeline. Income comes from PIP. Build power and the metal value of the army, defenses and economy come from completed units across the whole map. Production, excess and damage totals are sampled once per game second while spectating with full vision and the HUD enabled. The native HUD can smooth its readings, so the numbers may differ slightly. A dash means no sample is available.
+
+The chat overlay displays up to 40 seconds of earlier messages with game timestamps, including map point labels and unit or resource transfers. It keeps the last 512 messages in memory and skips private and ignored messages. Opening the normal chat input or requesting the full chat history still accesses live chat. Sending a message always sends it to the current session. Reloading LuaUI or leaving full vision clears the recorded chat and cumulative statistics.
+
 ## Limitations
 
-Only recorded history is available. PIP stores selected weapon events and horizontal positions. Projectile altitude, beam endpoints, flight height and the orientation of static fallback models are approximate. The viewer cannot reproduce every shot or changes in visibility of individual model pieces. HUD and sound reflect the current game. The simulation or replay continues unless paused separately.
+Only recorded history is available. PIP stores selected weapon events and horizontal positions. Projectile altitude, beam endpoints, flight height and the orientation of static fallback models are approximate. The viewer cannot reproduce every shot or changes in visibility of individual model pieces. The player list, replay controls, chat sounds and other audio still reflect the current game. The simulation or replay continues unless paused separately.

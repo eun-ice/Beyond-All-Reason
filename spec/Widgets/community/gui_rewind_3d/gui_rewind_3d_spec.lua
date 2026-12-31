@@ -236,7 +236,111 @@ local function setupAnimation()
 	end)
 end
 
+local function setupMinimap(map)
+	map.live, map.seeks = 1200, 0
+	return setupViewer(nil, function(env, store)
+		env.Spring.GetGameFrame = function()
+			return map.live
+		end
+		store.feeder = 1
+		env.WG.pip1 = {
+			historySeek = function()
+				error("unexpected seek on regular PIP")
+			end,
+		}
+		env.WG.pip0 = {
+			getHistoryEnabled = function()
+				return true
+			end,
+			IsMinimized = function()
+				return map.minimized
+			end,
+			historyGetView = function()
+				return { store = store }
+			end,
+			historyGetLayout = function()
+				return { visible = map.shown }
+			end,
+			historyGetState = function()
+				return map.active, map.frame, map.playing
+			end,
+			historySeek = function(f)
+				assert.is_true(f < map.live - 1)
+				if not map.active then
+					map.playing = true
+				end
+				map.seeks = map.seeks + 1
+				map.active, map.shown, map.frame = true, true, f
+			end,
+			historyPlay = function(play)
+				map.playing = play
+			end,
+			historyExit = function()
+				map.active, map.playing = false, false
+			end,
+			historyShowStrip = function(show)
+				map.shown = show
+			end,
+		}
+	end)
+end
+
 describe("3D Rewind", function()
+	it("drives the minimap from the 3D clock during playback and scrubbing, then restores live mode", function()
+		local map = {}
+		local widget = setupMinimap(map)
+		assert.equal(900, map.frame)
+		assert.is_false(map.playing)
+		widget:Update(1)
+		assert.equal(1, map.seeks)
+		widget:MousePress(438, 48, 1)
+		widget:Update(1.05)
+		assert.equal(931.5, map.frame)
+		widget:MousePress(366, 48, 1)
+		widget:Update(2)
+		assert.equal(871.5, map.frame)
+		widget:MousePress(600, 42, 1)
+		assert.is_true(map.frame < 871.5)
+		widget:MouseMove(800)
+		widget:MouseRelease()
+		assert.is_false(map.active)
+		map.live = 1210
+		widget:Update(1)
+		assert.equal(1200, map.frame)
+		assert.is_false(map.playing)
+		widget:KeyPress(27)
+		assert.is_false(map.active)
+		assert.is_false(map.shown)
+	end)
+
+	it("resumes a pre-existing minimap replay only with full vision", function()
+		local map = { active = true, shown = true, frame = 123, playing = true }
+		local widget, state = setupMinimap(map)
+		assert.equal(900, map.frame)
+		assert.is_false(map.playing)
+		state.toggle()
+		assert.equal(123, map.frame)
+		assert.is_true(map.playing)
+		assert.is_true(map.shown)
+		state.toggle()
+		state.fullView = false
+		widget:Update(0)
+		assert.is_false(map.active)
+		assert.is_true(map.shown)
+	end)
+
+	it("leaves a minimized map alone and preserves an already visible live timeline", function()
+		local map = { minimized = true, shown = true }
+		local widget = setupMinimap(map)
+		assert.equal(0, map.seeks)
+		map.minimized = false
+		widget:Update(0)
+		assert.equal(900, map.frame)
+		widget:Shutdown()
+		assert.is_false(map.active)
+		assert.is_true(map.shown)
+	end)
+
 	it("replays the recorded stride and turret turn after death in either direction", function()
 		local widget, state = setupAnimation()
 		state.toggle()
@@ -376,6 +480,196 @@ describe("3D Rewind", function()
 		widget:DrawScreen()
 		assert.same({}, state.drawn)
 		assert.same({ 1, 2 }, state.shapes)
+	end)
+
+	it("replays filtered chat at its game time without forwarding or saving private lines", function()
+		local now, hidden, typing, printed, processor = 800, false, false, {}, nil
+		local widget, state = setupViewer(nil, function(env)
+			env.Spring.GetGameFrame = function()
+				return now
+			end
+			env.WG.chat = {
+				addChatProcessor = function(_, callback)
+					processor = callback
+				end,
+				removeChatProcessor = function()
+					processor = nil
+				end,
+				getHide = function()
+					return hidden
+				end,
+				setHide = function(value)
+					hidden = value
+				end,
+				isInputActive = function()
+					return typing
+				end,
+			}
+			env.WG.fonts = {
+				getFont = function()
+					return {
+						Begin = noop,
+						End = noop,
+						SetTextColor = noop,
+						WrapText = function(_, text)
+							return text, 1
+						end,
+						Print = function(_, text)
+							printed[#printed + 1] = text
+						end,
+					}
+				end,
+			}
+		end)
+		assert.is_function(processor)
+		---@cast processor function
+		assert.equal("hold", processor(now, 1, "Alice", "A", "hold", 1, false))
+		widget:AddConsoleLine("<Alice> hold")
+		processor(now, 1, "Alice", "A", "secret", 2, false)
+		widget:AddConsoleLine("<Alice> Private: secret")
+		processor(now, 1, "Alice", "A", "secret", 2, false)
+		processor(now, 2, "Alice", "A", "muted", 3, true)
+		widget:AddConsoleLine("[Alice] muted")
+		now = 930
+		processor(now, 3, "Alice", "A", "bridge", 4, false)
+		widget:AddConsoleLine("Alice added point: bridge")
+		widget:DrawPreDecals()
+		widget:DrawScreen()
+		assert.is_true(hidden)
+		widget:DrawScreenPost()
+		assert.is_false(hidden)
+		assert.same({ "00:26", "A  hold" }, printed)
+		printed = {}
+		widget:MousePress(438, 48, 1)
+		widget:Update(1.05)
+		widget:DrawPreDecals()
+		widget:DrawScreen()
+		widget:DrawScreenPost()
+		assert.same({ "00:26", "A  hold", "00:31", "A  *  bridge" }, printed)
+		typing, printed = true, {}
+		widget:DrawScreen()
+		assert.is_false(hidden)
+		assert.same({}, printed)
+		typing, hidden = false, true
+		widget:DrawScreen()
+		widget:DrawScreenPost()
+		assert.is_true(hidden)
+		state.fullView = false
+		widget:Update(0)
+		assert.is_nil(processor)
+	end)
+
+	it("uses the watched team's PIP resources and historical alliance totals and restores the top bar", function()
+		local bars, indicators, sampled, displayed = true, false, 12, {}
+		local recording = {
+			outCount = 3,
+			outId = { 12, 14, 16 },
+			outDef = { 1, 1, 1 },
+			outFlags = { 0, 0, 0 },
+			outTeam = { 3, 4, 3 },
+			outBuild = { 1, 1, 0.6 },
+			outX = { 50, 80, 90 },
+			outZ = { 80, 100, 160 },
+			Materialize = function()
+				return true
+			end,
+			ResourcesAt = function(_, team, f)
+				assert.equal(900, f)
+				return { team * 10, 300, 11, team, 0.95, 750, 900, 45, 99, 0.8, 0.4 }
+			end,
+		}
+		local widget, state = setupViewer(recording, function(env)
+			env.Spring.GetLocalTeamID = function()
+				return 4
+			end
+			env.Spring.GetCameraRotation = function()
+				return 0, 0, 0
+			end
+			env.Spring.GetAllyTeamList = function()
+				return { 4, 3, 99 }
+			end
+			env.Spring.GetTeamList = function(id)
+				return { id }
+			end
+			env.Spring.GetTeamStartPosition = function(id)
+				return id, 0, 0
+			end
+			env.Spring.GetTeamResourceStats = function(id)
+				return 0, sampled + id, 7
+			end
+			env.Spring.GetTeamDamageStats = function(id)
+				return sampled * id
+			end
+			env.Spring.IsSphereInView = function()
+				return false
+			end
+			env.UnitDefs[1].metalCost, env.UnitDefs[1].speed, env.UnitDefs[1].weapons = 85, 10, { {} }
+			env.WG.topbar = {
+				GetPosition = function()
+					return { 0, 750, 1200, 800 }
+				end,
+				getResourceBarsVisible = function()
+					return bars
+				end,
+				setResourceBarsVisible = function(value)
+					bars = value
+				end,
+				getIndicatorsVisible = function()
+					return indicators
+				end,
+				setIndicatorsVisible = function(value)
+					indicators = value
+				end,
+			}
+			env.WG.spectator_hud = {
+				getWidgetSize = function()
+					return 1
+				end,
+				getConfig = function()
+					return 4
+				end,
+				getMetricEnabled = function(key)
+					return key == "armyValue" or key == "metalProduced" or key == "damageDealt"
+				end,
+			}
+			env.gl.Text = function(text)
+				displayed[#displayed + 1] = text
+			end
+		end)
+		assert.is_false(bars)
+		widget:GameFrame(900)
+		sampled = 66
+		widget:GameFrame(930)
+		widget:DrawPreDecals()
+		widget:DrawScreen()
+		displayed = {}
+		widget:DrawScreenPost()
+		assert.same({
+			"40",
+			"300",
+			"-11",
+			"+4",
+			"750",
+			"900",
+			"-45",
+			"+99",
+			"MP",
+			"15",
+			"6%",
+			"16",
+			"AV",
+			"85",
+			"0%",
+			"85",
+			"Dmg",
+			"36",
+			"33%",
+			"48",
+		}, displayed)
+		state.fullView = false
+		widget:Update(0)
+		assert.is_true(bars)
+		assert.is_false(indicators)
 	end)
 
 	it("freezes clean terrain and depth while the replay advances, refreshing both after a camera move", function()
