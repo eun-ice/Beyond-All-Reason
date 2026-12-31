@@ -560,8 +560,188 @@ describe("3D Rewind", function()
 		assert.is_nil(processor)
 	end)
 
+	it("replays the roster before resignation with the user's columns and protects hidden award buttons", function()
+		local f, resigned, full, showIncome = 10, false, true, true
+		local settings = { m_active_Table = {}, customScale = 1, absoluteResbarValues = false, alwaysHideSpecs = false }
+		local snapshot = {} ---@type table
+		local function livePosition()
+			return { 90, 1000, 0, 1200 }
+		end
+		local live = {
+			GetPosition = livePosition,
+			GetModuleActive = function(i)
+				return i == 10 or i == 11 and showIncome
+			end,
+			GetScale = function()
+				return 1.2
+			end,
+			GetAlwaysHideSpecs = function()
+				return true
+			end,
+			GetAbsoluteResbars = function()
+				return true
+			end,
+		}
+		local store = {}
+		local env = SpecEnv.new({
+			widget = {},
+			BAR = { Utilities = {} },
+			Game = { gameSpeed = 30 },
+			WG = { advplayerlist_api = live, pipHistoryStore = store, awards = {} },
+			Spring = {
+				GetSpectatingState = function()
+					return true, full
+				end,
+				GetGameFrame = function()
+					return f
+				end,
+				GetViewGeometry = function()
+					return 1200, 800
+				end,
+				GetLocalTeamID = function()
+					return 1
+				end,
+				GetPlayerList = function()
+					return { 5, 6 }
+				end,
+				GetTeamList = function()
+					return { 1, 2 }
+				end,
+				GetPlayerInfo = function(id)
+					return "Player", true, id == 6 and resigned, id - 4
+				end,
+				GetTeamInfo = function(id)
+					return id, id + 4, id == 2 and resigned
+				end,
+			},
+			includes = {
+				["luaui/Widgets/gui_advplayerslist.lua"] = function(_, private)
+					private.widget.GetInfo = function()
+						return { version = 46 }
+					end
+					private.widget.SetConfigData = function(_, data)
+						settings = data
+					end
+					private.widget.Initialize = function()
+						private.WG.advplayerlist_api = {
+							GetPosition = function()
+								return { 150, 1000, 0, 1200 }
+							end,
+						}
+					end
+					private.widget.Shutdown = noop
+					private.CreateMainList, private.SortList, private.SetModulesPositionX = noop, noop, noop
+					private.doCreateLists = noop
+					private.widget.DrawScreen = function()
+						local sp = private.Spring
+						snapshot = {
+							players = sp.GetPlayerList(2, true),
+							dead = select(3, sp.GetTeamInfo(2)),
+							metal = sp.GetTeamResources(2, "metal"),
+							energy = sp.GetTeamResources(2, "energy"),
+							conversion = sp.GetTeamRulesParam(2, "mmLevel"),
+						}
+					end
+				end,
+			},
+		})
+		SpecEnv.include(env, "Widgets/community/gui_rewind_3d/gui_rewind_3d_hud.lua")
+		local overlay = env.widget
+		overlay:Initialize()
+		local state = {
+			store = store,
+			ResourcesAt = function(_, team, at, r)
+				r[1], r[6], r[11] = at + team, at * team, 0.65
+				return r
+			end,
+		}
+		local function render(at)
+			snapshot = {}
+			env.WG.rewind3dOverlay.prepare(state, at, function(panel, x, y, w, h)
+				panel.x, panel.y, panel.w, panel.h, panel.saved = x, y, w, h, true
+				return true
+			end, noop, noop)
+			overlay:DrawScreen()
+		end
+		f, resigned = 40, true
+		overlay:TeamDied(2)
+		render(39)
+		assert.same({ players = { 6 }, dead = false, metal = 41, energy = 78, conversion = 0.65 }, snapshot)
+		assert.is_true(settings.m_active_Table.resources and settings.m_active_Table.income)
+		assert.is_true(settings.absoluteResbarValues and settings.alwaysHideSpecs)
+		assert.equal(1.2, settings.customScale)
+		assert.equal(150, live.GetPosition()[1])
+		assert.is_true(overlay:MousePress(890, 225, 1))
+		assert.is_false(overlay:MousePress(100, 50, 1))
+		showIncome = false
+		render(40)
+		assert.is_false(settings.m_active_Table.income)
+		assert.same({}, snapshot.players)
+		assert.is_true(snapshot.dead)
+		assert.equal(0, snapshot.metal)
+		render(15)
+		assert.equal(17, snapshot.metal)
+		full = false
+		overlay:Update(0)
+		assert.equal(livePosition, live.GetPosition)
+		assert.is_false(overlay:MousePress(890, 225, 1))
+		full = true
+		overlay:Update(0)
+		render(15)
+		assert.same({}, snapshot)
+		overlay:Shutdown()
+		assert.is_nil(env.WG.rewind3dOverlay)
+	end)
+
+	it("covers only active spectator vote banners, including results, until expiry or exit", function()
+		local now, patches = 1, {}
+		local widget, state, graphics = setupViewer(nil, function(env)
+			env.os = {
+				clock = function()
+					return now
+				end,
+			}
+			env.WG.topbar = {
+				GetPosition = function()
+					return { 100, 750, 1100, 800 }
+				end,
+			}
+		end)
+		widget:DrawPreDecals()
+		graphics.TexRect = function(x, y, right, top)
+			if top == 750 then
+				patches[#patches + 1] = { x, y, right, top }
+			end
+		end
+		local function render()
+			patches = {}
+			widget:DrawScreen()
+			widget:DrawScreenPost()
+			return patches
+		end
+		widget:AddConsoleLine('<Player> called a vote for command "stop"')
+		assert.same({}, render())
+		widget:AddConsoleLine('[f=900] > host * Player called a vote for command "stop" [!vote y, !vote n]')
+		local banner = render()
+		assert.equal(1, #banner)
+		assert.equal(600, banner[1][1])
+		assert.is_true(banner[1][2] > 700 and banner[1][3] < 900)
+		now = 60
+		widget:AddConsoleLine('> host * Vote in progress: "stop" [y:1/4, n:1/3] (43s remaining)')
+		now = 80
+		assert.same(banner, render())
+		widget:AddConsoleLine('> host * Vote for command "stop" passed.')
+		assert.same(banner, render())
+		now = 85
+		assert.same({}, render())
+		widget:AddConsoleLine('> host * Player called a vote for command "stop"')
+		state.toggle()
+		assert.same({}, render())
+	end)
+
 	it("uses the watched team's PIP resources and historical alliance totals and restores the top bar", function()
 		local bars, indicators, sampled, displayed = true, false, 12, {}
+		local sliders, positions = {}, {}
 		local recording = {
 			outCount = 3,
 			outId = { 12, 14, 16 },
@@ -633,7 +813,17 @@ describe("3D Rewind", function()
 					return key == "armyValue" or key == "metalProduced" or key == "damageDealt"
 				end,
 			}
-			env.gl.Text = function(text)
+			env.WG.FlowUI = {
+				Draw = {
+					Element = noop,
+					RectRound = noop,
+					SliderKnob = function(x)
+						sliders[#sliders + 1] = x
+					end,
+				},
+			}
+			env.gl.Text = function(text, x)
+				positions[text] = x
 				displayed[#displayed + 1] = text
 			end
 		end)
@@ -667,6 +857,9 @@ describe("3D Rewind", function()
 			"33%",
 			"48",
 		}, displayed)
+		assert.equal(3, #sliders)
+		assert.is_true(sliders[1] < sliders[2] and sliders[2] < sliders[3])
+		assert.is_true(positions["33%"] < positions["6%"] and positions["6%"] < positions["0%"])
 		state.fullView = false
 		widget:Update(0)
 		assert.is_true(bars)

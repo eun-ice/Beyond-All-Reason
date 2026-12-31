@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.6.0",
+		version = "0.7.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -69,7 +69,50 @@ local panelWidth, panelHeight = 590, 72
 local trackLeft, trackRight = 146, 476
 local tabLeft, tabRight = 217, 373
 
+-- Save the historical scene under live overlays before their DrawScreen calls.
+local panels = { vote = {}, stats = {} }
+
+local function releasePanel(panel)
+	panel.saved = false
+	if panel.texture then
+		gl.DeleteTexture(panel.texture)
+		panel.texture = nil
+	end
+end
+
+local function savePanel(panel, x, y, w, h)
+	panel.saved = false
+	w, h = math.floor(math.min(w, width - x)), math.floor(math.min(h, height - y))
+	if w <= 0 or h <= 0 or x < 0 or y < 0 then
+		return
+	end
+	if panel.w ~= w or panel.h ~= h then
+		releasePanel(panel)
+	end
+	panel.texture = panel.texture or gl.CreateTexture(w, h, { min_filter = GL.NEAREST, mag_filter = GL.NEAREST })
+	if panel.texture then
+		panel.x, panel.y, panel.w, panel.h = x, y, w, h
+		gl.CopyToTexture(panel.texture, 0, 0, vpx + x, vpy + y, w, h)
+		panel.saved = true
+	end
+	return panel.saved
+end
+
+local function restorePanel(panel)
+	if panel.saved and panel.texture then
+		gl.Color(1, 1, 1, 1)
+		gl.Blending(false)
+		gl.Texture(panel.texture)
+		gl.TexRect(panel.x, panel.y, panel.x + panel.w, panel.y + panel.h, false, true)
+		gl.Texture(false)
+		gl.Blending(true)
+	end
+	panel.saved = false
+end
+
 local function releaseTexture()
+	releasePanel(panels.vote)
+	releasePanel(panels.stats)
 	captured = false
 	sceneFrame = nil
 	if groundHeights then
@@ -161,7 +204,7 @@ local function useTopbar()
 	if not view or type(view.ResourcesAt) ~= "function" then
 		return
 	end
-	local bar = WG.topbar
+	local bar = WG.topbar ---@type table?
 	if bar == hud.bar then
 		return
 	end
@@ -653,6 +696,10 @@ do
 end
 
 local function close()
+	local overlay = WG.rewind3dOverlay ---@type table?
+	if overlay and overlay.close then
+		overlay.close()
+	end
 	audio.pause()
 	restoreSounds()
 	restoreMinimap()
@@ -725,9 +772,41 @@ local function observeChat(f, kind, name, display, text, original, ignored)
 	return text
 end
 
+-- Vote interface has no visibility API. Follow its host messages and real-time timeout.
+local function trackVote(lines)
+	local vote = panels.vote
+	for line in lines:gmatch("[^\n]+") do
+		line = line:match("^%[f=%d+%] (.*)$") or line
+		if line:sub(1, 1) == ">" and line:sub(3, 3) ~= "<" then
+			local command = line:match(' called a vote .- "([^"]+)')
+			if command then
+				vote.title = "  " .. command:sub(1, 1):upper() .. command:sub(2) .. "?  "
+				vote.untilTime = os.clock() + 77
+			elseif vote.title and line:find("* Vote in progress:", 1, true) then
+				vote.untilTime = os.clock() + 77
+			elseif
+				vote.title
+				and (
+					line:find("* Vote for command", 1, true)
+					or line:find("* Vote cancelled", 1, true)
+					or line:find("* Game starting, cancelling ", 1, true)
+					or line:find(" vote (command executed directly by ", 1, true)
+				)
+			then
+				vote.untilTime = os.clock() + 4
+			elseif vote.title and line:find(", you cannot vote currently, there is no vote in progress.", 1, true) then
+				vote.untilTime = os.clock() + 2
+			end
+		end
+	end
+end
+
 -- Chat runs first (lower layer). Only keep its formatted output from this
 -- delivery. A chat redraw can also run processors on old lines.
 function widget:AddConsoleLine(lines)
+	if eligible() and lines:find(">", 1, true) then
+		trackVote(lines)
+	end
 	if #chat.pending == 0 then
 		return
 	end
@@ -2844,94 +2923,212 @@ local function totalsAt(state, sides)
 	return totals
 end
 
-local siOptions = {}
-local function numberText(value)
+local function numberText(value, metric)
 	if not value then
 		return "–"
 	end
-	if value >= 1000 then
-		return string.formatSI(value, siOptions)
+	if metric then
+		if value >= 1000000 then
+			return string.format(value >= 10000000 and "%dM" or "%.1fM", value / 1000000)
+		elseif value >= 1000 then
+			return string.format(value >= 10000 and "%dk" or "%.1fk", value / 1000)
+		end
+		return string.format("%d", value)
 	end
-	return tostring(math.floor(value + 0.5))
+	if value > 9999999 then
+		return string.format("%.0fm", value / 1000000)
+	elseif value > 9999 then
+		return string.format("%.0fk", value / 1000)
+	end
+	return string.format("%.0f", value)
 end
 
-local function drawResource(x, y, w, h, resource, r, offset)
+local function hudText(font, text, x, y, size, align, r, g, b, maxWidth)
+	if font then
+		if maxWidth then
+			size = math.min(size, math.floor(maxWidth / math.max(0.01, font:GetTextWidth(text))))
+		end
+		font:SetTextColor(r, g, b, 1)
+		font:Print(text, x, y, size, align)
+	else
+		gl.Color(r, g, b, 1)
+		gl.Text(text, x, y, size, align)
+	end
+end
+
+local function rounded(x, y, right, top, radius, color, gradient)
+	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
+	if draw and draw.RectRound then
+		draw.RectRound(x, y, right, top, radius, 1, 1, 1, 1, color, gradient)
+	else
+		gl.Color(color[1], color[2], color[3], color[4])
+		gl.Rect(x, y, right, top)
+	end
+end
+
+local function drawResource(x, y, w, h, resource, r, offset, unit, skew)
 	local energy = offset > 0
-	gl.Color(0.026, 0.048, 0.06, 0.96)
-	gl.Rect(x, y, x + w, y + h)
+	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
+	local inset = math.floor(skew / 2)
+	if draw and draw.Element then
+		local edge = skew > 0 and (energy and { brx = -skew } or { blx = skew }) or nil
+		draw.Element(x, y, x + w, y + h, 0, 0, 1, 1, nil, nil, nil, nil, nil, nil, nil, nil, nil, edge)
+	else
+		gl.Color(0.04, 0.04, 0.04, 0.85)
+		gl.Rect(x, y, x + w, y + h)
+	end
+	local pad = math.floor(h / 7)
+	local half = math.floor((WG.FlowUI and WG.FlowUI.elementPadding or 0) * 0.5 + 0.5)
+	local icon = x + pad + half + (energy and 0 or inset)
 	gl.Color(1, 1, 1, 1)
 	gl.Texture("LuaUI/Images/" .. resource .. ".png")
-	gl.TexRect(x + h * 0.12, y + h * 0.14, x + h * 0.84, y + h * 0.86)
+	gl.TexRect(icon, y + pad + half, icon + h - 2 * pad, y + h - pad + half)
 	gl.Texture(false)
 	if not r then
 		gl.Text("–", x + w * 0.55, y + h * 0.36, h * 0.4, "co")
 		return
 	end
 	local amount, capacity, pull, income = r[offset + 1], r[offset + 2], r[offset + 3], r[offset + 4]
-	local start, finish = x + w * 0.32, x + w * 0.96
+	local start = x + h + math.floor(53 * unit) + (energy and 0 or inset)
+	local finish = x + w - math.floor(14.5 * unit) - (energy and inset or 0)
+	local bar = math.max(1, math.floor(h / 7 + 0.5))
+	local base = y + math.floor(h / 4.4 + 0.5)
 	local fill = math.max(0.0, math.min(1.0, amount / math.max(1.0, capacity)))
-	gl.Color(0.25, 0.3, 0.34, 1)
-	gl.Rect(start, y + 0.16 * h, finish, y + 0.34 * h)
-	gl.Color(1, energy and 0.9 or 1, energy and 0.3 or 1, 1)
-	gl.Rect(start, y + 0.16 * h, start + (finish - start) * fill, y + 0.34 * h)
-	gl.Text(numberText(amount), (start + finish) * 0.5, y + h * 0.51, h * 0.39, "co")
-	gl.Color(0.76, 0.81, 0.86, 1)
-	gl.Text(numberText(capacity), finish, y + h * 0.52, h * 0.31, "ro")
-	gl.Color(1, 0.44, 0.38, 1)
-	gl.Text((pull > 0 and "-" or "") .. numberText(pull), start - 0.09 * h, y + h * 0.59, h * 0.31, "ro")
-	gl.Color(0.55, 1, 0.58, 1)
-	gl.Text((income > 0 and "+" or "") .. numberText(income), start - 0.09 * h, y + h * 0.16, h * 0.31, "ro")
-	local share = start + (finish - start) * r[offset + 5]
-	gl.Color(1, 0.25, 0.2, 1)
-	gl.Rect(share - 1, y + 0.11 * h, share + 1, y + 0.39 * h)
+	rounded(start - 2, base - 2, finish + 2, base + bar + 2, bar * 0.4, { 0, 0, 0, 0.65 })
+	rounded(start - 1, base - 1, finish + 1, base + bar + 1, bar * 0.3, { 0.32, 0.32, 0.32, 0.85 })
+	rounded(start, base, finish, base + bar, bar * 0.2, { 0.07, 0.07, 0.07, 1 }, { 0.18, 0.18, 0.18, 1 })
+	if fill > 0 then
+		rounded(
+			start,
+			base,
+			start + math.max(bar * 0.5, (finish - start) * fill),
+			base + bar,
+			bar * 0.2,
+			energy and { 0.64, 0.58, 0, 1 } or { 0.51, 0.51, 0.5, 1 },
+			energy and { 1, 0.96, 0.25, 1 } or { 0.95, 0.95, 0.95, 1 }
+		)
+	end
+	local radius = math.floor(bar / 2) + math.floor(bar / 1.55)
+	local function slider(value, color)
+		local sx = math.floor(start + (finish - start) * value)
+		if draw and draw.SliderKnob then
+			draw.SliderKnob(sx, base + math.floor(bar / 2), radius, color)
+		else
+			rounded(sx - radius, base + bar / 2 - radius, sx + radius, base + bar / 2 + radius, 1, color)
+		end
+	end
+	if energy and r[11] then
+		slider(r[11], { 0.95, 0.95, 0.7, 1 })
+	end
+	slider(r[offset + 5], { 0.85, 0, 0, 1 })
+	gl.Color(1, 1, 1, 1)
+	local font = WG.fonts and WG.fonts.getFont(2)
+	if font then
+		font:Begin(true)
+		font:SetOutlineColor(0, 0, 0, 1)
+	end
+	hudText(
+		font,
+		numberText(amount),
+		(start + finish) / 2,
+		base + bar * 1.8,
+		h / 2.5,
+		"ocd",
+		1,
+		1,
+		energy and 0.74 or 1
+	)
+	hudText(font, numberText(capacity), finish, base + bar * 2.1, h / 3.2, "ord", 0.57, 0.57, energy and 0.45 or 0.57)
+	hudText(font, "-" .. numberText(pull), start - 10 * unit, base + bar * 2.15, h / 3, "ord", 0.94, 0.49, 0.49)
+	hudText(font, "+" .. numberText(income), start - 10 * unit, base - bar * 0.55, h / 3, "ord", 0.47, 0.92, 0.47)
+	if font then
+		font:End()
+	end
 end
 
-local function drawRow(x, y, w, h, titleText, a, b, leftColor, rightColor)
+-- Geometry and shading follow gui_spectator_hud, including the moving lead indicator.
+local function drawRow(x, y, w, h, titleText, a, b, leftColor, rightColor, firstRow, font)
 	local lead, fraction = "–", 0.5
+	local winner = { 0.5, 0.5, 0.5 }
 	if a and b then
 		local low, high = math.min(a, b), math.max(a, b)
 		local delta = low > 0 and math.floor(100 * (high - low) / low) or 0
 		lead = high > 0 and low == 0 and "∞" or (delta > 999 and "999+%" or delta .. "%")
 		fraction = high > 0 and a / (a + b) or 0.5
+		if a ~= b then
+			winner = a > b and leftColor or rightColor
+		end
 	end
-	local from, length = x + 0.18 * w, w * 0.8
-	local mid = from + fraction * length
-	gl.Color(0.035, 0.065, 0.085, 1)
-	gl.Rect(x, y, x + w, y + h)
-	gl.Color(0.085, 0.12, 0.14, 1)
-	gl.Rect(x, y, x + w, y + 1)
-	gl.Color(leftColor[1] * 0.65, leftColor[2] * 0.65, leftColor[3] * 0.65, 1)
-	gl.Rect(from, y + h * 0.07, mid, y + h * 0.93)
-	gl.Color(rightColor[1] * 0.65, rightColor[2] * 0.65, rightColor[3] * 0.65, 1)
-	gl.Rect(mid, y + h * 0.07, from + length, y + h * 0.93)
-	gl.Color(0.8, 0.88, 0.95, 0.65)
-	gl.Rect(mid - 0.5, y + h * 0.07, mid + 0.5, y + h * 0.93)
-	gl.Color(0.02, 0.03, 0.04, 0.82)
-	gl.Rect(from + length * 0.36, y + h * 0.07, from + length * 0.64, y + h * 0.93)
+	local u = h / 80
+	local border, pad = math.floor(5 * u), math.floor(8 * u)
+	local title = x + border + math.floor(6 * u)
+	local side = (h - 2 * pad) * 2
+	local l, r = title + math.floor(h * 1.5) + pad, x + w - border - pad - side
+	local mid = l + side + 1 + math.floor((r - l - 2 * side - 2) * fraction)
+	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
+	if draw and draw.Element then
+		draw.Element(x, y, x + w, y + h, firstRow and 0 or 1, 0, 0, 1, 0, 1, 1, 1)
+	else
+		gl.Color(0.04, 0.04, 0.04, 0.9)
+		gl.Rect(x, y, x + w, y + h)
+	end
+	local function segment(from, to, color)
+		local inset = pad + math.floor(12 * u)
+		gl.Color(color[1] * 0.4, color[2] * 0.4, color[3] * 0.4, 1)
+		gl.Rect(from, y + inset, to, y + h - inset)
+		gl.Color(color[1] * 0.7, color[2] * 0.7, color[3] * 0.7, 1)
+		gl.Rect(from, y + h / 2 - 4 * u, to, y + h / 2 + 4 * u)
+	end
+	segment(l + side, mid, leftColor)
+	segment(mid + side, r, rightColor)
+	local function knob(pos, color, factor)
+		local red, green, blue = color[1] * factor, color[2] * factor, color[3] * factor
+		local edge = math.max(1, math.floor(4 * u))
+		rounded(pos, y + pad, pos + side, y + h - pad, pad, { red * 0.8, green * 0.8, blue * 0.8, 1 })
+		rounded(pos + edge, y + pad + edge, pos + side - edge, y + h - pad - edge, pad - edge, { red, green, blue, 1 })
+	end
+	knob(l, leftColor, 0.6)
+	knob(r, rightColor, 0.6)
+	knob(mid, winner, a and b and a ~= b and 0.75 or 1)
 	gl.Color(1, 1, 1, 1)
-	local baseline = y + h * 0.32
-	gl.Text(titleText, x + 0.09 * w, baseline, h * 0.46, "co")
-	gl.Text(numberText(a), from + length * 0.17, baseline, h * 0.51, "co")
-	gl.Text(lead, from + length * 0.5, baseline, h * 0.44, "co")
-	gl.Text(numberText(b), from + length * 0.83, baseline, h * 0.51, "co")
+	local center = y + math.floor(h / 2)
+	local function value(text, pos)
+		hudText(font, text, pos + side / 2, center, math.floor(44 * u), "cvo", 1, 1, 1, side - 2 * math.floor(4 * u))
+	end
+	hudText(font, titleText, title + math.floor(h * 0.75), center, math.floor(40 * u), "cvo", 1, 1, 1)
+	value(numberText(a, true), l)
+	value(lead, mid)
+	value(numberText(b, true), r)
 end
 
----@param state PipHistoryView
-local function drawHud(state)
-	local topbar = hud.bar
-	local area = topbar and topbar.GetPosition and topbar.GetPosition()
-	if topbar and hud.bars and area then
-		local margin = WG.FlowUI and WG.FlowUI.elementMargin or 0
-		local skew = topbar.GetSkewConfig and topbar.GetSkewConfig()
-		local h = area[4] - area[2]
-		local x = area[1] - margin - (skew and skew.useSkew and math.floor(skew.skewTan * h) or 0)
-		local w = math.floor((area[3] - x) / 4.4)
-		local r = state:ResourcesAt(Spring.GetLocalTeamID(), frame, {})
-		drawResource(x, area[2], w, h, "metal", r, 0)
-		drawResource(x + w + margin, area[2], w, h, "energy", r, 5)
-		gl.Color(1, 1, 1, 1)
+local function prepareHud(state)
+	local area = WG.topbar and WG.topbar.GetPosition and WG.topbar.GetPosition()
+	local margin = WG.FlowUI and WG.FlowUI.elementMargin or 0
+	local vote = panels.vote
+	vote.saved = false
+	if vote.title and os.clock() <= vote.untilTime then
+		local ui = Spring.GetConfigFloat("ui_scale", 1)
+		local h = math.floor(height / 23 * ui) * 2
+		local font = WG.fonts and WG.fonts.getFont()
+		local titleWidth = font and font:GetTextWidth(vote.title) * h / 5 or 0
+		local w = math.max(math.floor(height / 6 * ui) * 2, math.min(math.ceil(titleWidth), math.floor(width / 2)))
+		local x = area and math.floor((area[1] + area[3]) / 2 + margin) or 0
+		local top = area and area[2] - margin or height
+		h = math.ceil((h - math.floor(h * 0.55)) / 2) * 2
+		savePanel(vote, x, top - h, w, h)
+	else
+		vote.title = nil
 	end
-
+	local overlay = WG.rewind3dOverlay ---@type table?
+	if overlay and overlay.prepare then
+		overlay.prepare(state, frame, savePanel, restorePanel, releasePanel)
+	end
+	local panel = panels.stats
+	panel.saved = false
+	panel.rows = nil
+	if type(state.ResourcesAt) ~= "function" then
+		return
+	end
 	local spec = WG.spectator_hud
 	if not (spec and spec.getConfig and spec.getWidgetSize) then
 		return
@@ -2959,6 +3156,43 @@ local function drawHud(state)
 	local uiScale = Spring.GetConfigFloat("ui_scale", 1) * spec.getWidgetSize() * width / 3840
 	local h = math.floor(math.min(math.floor(80 * #rows * uiScale), height / 2) / #rows)
 	local w = math.floor(768 * (h / 80))
+	if h > 0 then
+		panel.rows, panel.top, panel.rowHeight = rows, top, h
+		savePanel(panel, width - w, top - h * #rows, w, h * #rows)
+	end
+end
+
+---@param state PipHistoryView
+local function drawHud(state)
+	local topbar = hud.bar
+	local area = topbar and topbar.GetPosition and topbar.GetPosition()
+	if topbar and hud.bars and area then
+		local margin = WG.FlowUI and WG.FlowUI.elementMargin or 0
+		local skew = topbar.GetSkewConfig and topbar.GetSkewConfig()
+		local h = area[4] - area[2]
+		local shift = skew and skew.useSkew and skew.skewTan * h or 0
+		local x = area[1] - margin - math.floor(shift)
+		local unit = area[5] or h / 46
+		local w = math.floor((area[3] - x) / 4.4)
+		local r = state:ResourcesAt(Spring.GetLocalTeamID(), frame, {})
+		drawResource(x, area[2], w, h, "metal", r, 0, unit, shift)
+		drawResource(x + w + margin, area[2], w, h, "energy", r, 5, unit, shift)
+		gl.Color(1, 1, 1, 1)
+	end
+
+	local panel = panels.stats
+	local rows, sides = panel.rows, hud.sides
+	if not (rows and sides and panel.saved) then
+		return
+	end
+	restorePanel(panel)
+	local w, h, top = panel.w, panel.rowHeight, panel.top
+	---@cast w -nil
+	local font = WG.fonts and WG.fonts.getFont()
+	if font then
+		font:Begin(true)
+		font:SetOutlineColor(0.05, 0.05, 0.05, 0.95)
+	end
 	local totals = totalsAt(state, sides)
 	local a, b = totals[1], totals[2]
 	---@cast a -nil
@@ -2966,7 +3200,22 @@ local function drawHud(state)
 	local leftColor = { Spring.GetTeamColor(sides[1].teams[1]) }
 	local rightColor = { Spring.GetTeamColor(sides[2].teams[1]) }
 	for i, metric in ipairs(rows) do
-		drawRow(width - w, top - h * i, w, h, metric[2], a[metric[1]], b[metric[1]], leftColor, rightColor)
+		drawRow(
+			width - w,
+			top - h * i,
+			w,
+			h,
+			metric[2],
+			a[metric[1]],
+			b[metric[1]],
+			leftColor,
+			rightColor,
+			i == 1,
+			font
+		)
+	end
+	if font then
+		font:End()
 	end
 end
 
@@ -2976,15 +3225,11 @@ function widget:DrawScreenPost()
 		return
 	end
 	hud.presented = false
-	if
-		view
-		and captured
-		and visible()
-		and fullView()
-		and view.store == WG.pipHistoryStore
-		and type(view.ResourcesAt) == "function"
-	then
-		drawHud(view)
+	if view and captured and visible() and fullView() and view.store == WG.pipHistoryStore then
+		restorePanel(panels.vote)
+		if type(view.ResourcesAt) == "function" then
+			drawHud(view)
+		end
 	end
 end
 
@@ -3089,6 +3334,7 @@ function widget:DrawScreen()
 	if view and captured and visible() and fullView() and view.store == WG.pipHistoryStore then
 		hud.presented = true
 		drawChat()
+		prepareHud(view)
 	end
 	if not visible() then
 		return
