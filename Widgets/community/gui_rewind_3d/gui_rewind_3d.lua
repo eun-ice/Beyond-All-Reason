@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: GPL-2.0-or-later
-local widget = widget
+local widget = widget ---@type Widget
 
 function widget:GetInfo()
 	return {
 		name = "3D Rewind",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.1.0",
+		version = "0.2.0",
 		license = "GNU GPL, v2 or later",
 		layer = -99999,
 		enabled = true,
@@ -32,8 +32,8 @@ local isSphereInView = Spring.IsSphereInView
 local drawShape = gl.UnitShape
 local view ---@type PipHistoryView?
 local scene ---@type string?
+local shadowMask ---@type string?
 local shader ---@type integer?
-local colorLocation ---@type integer
 local width, height, vpx, vpy = Spring.GetViewGeometry()
 local left, bottom, scale = 0, 0, 1 ---@type number, number, number
 local frame, first, last, rate = 0, 0, 0, 0 ---@type number, number, number, number
@@ -46,6 +46,10 @@ local tabLeft, tabRight = 217, 373
 
 local function releaseTexture()
 	captured = false
+	if shadowMask then
+		gl.DeleteTexture(shadowMask)
+		shadowMask = nil
+	end
 	if scene then
 		gl.DeleteTexture(scene)
 		scene = nil
@@ -72,39 +76,123 @@ local function fullView()
 	return (spec or replay) and full
 end
 
+local uniforms = {}
+
 local function createShader()
 	shader = gl.CreateShader({
 		vertex = [[
-			#version 420 compatibility
+			#version 150 compatibility
+			uniform mat4 viewInv, viewProj;
+			uniform vec3 sun;
+			uniform float shadowPass;
+			uniform sampler2D terrain;
 			out vec2 uv;
-			out vec3 normal;
+			out vec3 normal, tangent, toEye;
+			out float occlusion;
+
+			float ground(vec2 pos) {
+				vec2 size = vec2(textureSize(terrain, 0));
+				return textureLod(terrain, (pos / 8.0 + 0.5) / size, 0.0).r;
+			}
+
 			void main() {
 				uv = gl_MultiTexCoord0.xy;
-				normal = gl_NormalMatrix * gl_Normal;
-				gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
+				if (shadowPass < 0.0) {
+					gl_Position = gl_Vertex;
+					return;
+				}
+				vec4 eye = gl_ModelViewMatrix * gl_Vertex;
+				if (shadowPass > 0.0) {
+					// Project each vertex along the sun ray, correcting for the slope at the landing point.
+					vec3 world = (viewInv * eye).xyz;
+					vec2 slope = sun.xz / max(sun.y, 0.25);
+					vec2 pos = world.xz - slope * max(0.0, world.y - ground(world.xz));
+					pos = world.xz - slope * max(0.0, world.y - ground(pos));
+					gl_Position = viewProj * vec4(pos.x, ground(pos) + 0.6, pos.y, 1.0);
+					return;
+				}
+				mat3 toWorld = mat3(viewInv) * gl_NormalMatrix;
+				normal = toWorld * gl_Normal;
+				tangent = toWorld * gl_MultiTexCoord5.xyz;
+				toEye = mat3(viewInv) * -eye.xyz;
+				// BAR stores vertex ambient occlusion in the low bits of the U coordinate.
+				occlusion = clamp(fract(uv.x * 16384.0), 0.1, 1.0);
+				gl_Position = gl_ProjectionMatrix * eye;
 			}
 		]],
 		fragment = [[
-			#version 420 compatibility
-			uniform sampler2D diffuse;
-			uniform vec3 team;
+			#version 150 compatibility
+			uniform sampler2D diffuse, material, normalMap, mask;
+			uniform samplerCube environment;
+			uniform vec3 team, sun, ambient, sunlight, specular;
+			uniform float shadowPass, hasNormal;
 			in vec2 uv;
-			in vec3 normal;
+			in vec3 normal, tangent, toEye;
+			in float occlusion;
 			out vec4 color;
+
 			void main() {
+				if (shadowPass < 0.0) {
+					vec2 d = 0.45 / vec2(textureSize(mask, 0));
+					float coverage = texture(mask, uv + d).r + texture(mask, uv - d).r
+						+ texture(mask, uv + vec2(d.x, -d.y)).r + texture(mask, uv + vec2(-d.x, d.y)).r;
+					color = vec4(0.02, 0.025, 0.04, -shadowPass * coverage * 0.25);
+					return;
+				}
+				vec4 extra = texture(material, uv);
+				if (extra.a < 0.5) discard;
+				if (shadowPass > 0.0) {
+					color = vec4(1.0);
+					return;
+				}
+
+				vec3 n = normalize(normal);
+				if (hasNormal > 0.0 && dot(tangent, tangent) > 0.01) {
+					vec3 t = normalize(tangent);
+					vec3 detail = texture(normalMap, uv).rgb * 2.0 - 1.0;
+					n = normalize(mat3(t, cross(n, t), n) * detail);
+				}
+
 				vec4 texel = texture(diffuse, uv);
-				float lighting = 0.62 + 0.48 * max(0.0, dot(normalize(normal),normalize(vec3(0.3,0.65,0.8))));
-				color = vec4(mix(texel.rgb, team, texel.a) * lighting, 1.0);
+				vec3 base = mix(texel.rgb, team, texel.a);
+				vec3 eye = normalize(toEye);
+				float lit = max(dot(n, sun), 0.0);
+				float metal = extra.g;
+				float rough = max(0.25, extra.b);
+				float gloss = pow(max(dot(n, normalize(sun + eye)), 0.0), 6.0 / (rough * rough));
+				float rim = pow(1.0 - clamp(dot(eye, n), 0.0, 1.0), 4.0);
+				vec3 reflectance = mix(vec3(0.065), base, metal);
+				vec3 reflected = textureLod(environment, reflect(-eye, n), rough * 5.0).rgb;
+				vec3 light = ambient * (0.78 + 0.37 * n.y) + sunlight * (lit * 1.15);
+				vec3 rgb = base * light * mix(0.52, 1.0, occlusion);
+				vec3 fresnel = mix(reflectance, vec3(1.0), rim);
+				rgb += reflected * fresnel * (1.0 - 0.7 * rough) * occlusion;
+				rgb += specular * fresnel * gloss * lit * (3.0 - rough);
+				rgb += base * (texel.a * 0.35);
+				rgb += base * extra.r;
+				color = vec4(rgb, 1.0);
 			}
 		]],
-		uniformInt = { diffuse = 0 },
+		uniformInt = { diffuse = 0, material = 1, normalMap = 2, mask = 3, terrain = 4, environment = 5 },
 	})
 	if not shader or shader == 0 then
 		Spring.Echo(gl.GetShaderLog())
 		shader = nil
 		return false
 	end
-	colorLocation = gl.GetUniformLocation(shader, "team")
+	for _, name in ipairs({
+		"viewInv",
+		"viewProj",
+		"sun",
+		"ambient",
+		"sunlight",
+		"specular",
+		"team",
+		"hasNormal",
+		"shadowPass",
+	}) do
+		uniforms[name] = gl.GetUniformLocation(shader, name)
+	end
 	return true
 end
 
@@ -200,16 +288,15 @@ end
 ---@field canFly boolean
 ---@field floatOnWater boolean
 ---@field wantedHeight number
+---@field isBuilding boolean
 ---@field radius number
+---@field customParams table<string, string>
 
----@param state PipHistoryView
----@param program integer
-local function drawUnits(state, program)
-	gl.DepthTest(true)
-	gl.DepthMask(true)
-	gl.Blending(false)
-	gl.Culling(GL.BACK)
-	gl.UseShader(program)
+-- Reuse the visible list for both passes. PIP has no altitude or piece poses.
+local visibleUnits = {}
+local function collectUnits(state)
+	local cx, cy, cz = Spring.GetCameraPosition()
+	local count, castShadows = 0, false
 	for i = 1, state.outCount do
 		local id, defID = state.outId[i], state.outDef[i]
 		local def = UnitDefs[defID] ---@type RewindUnitDef?
@@ -222,20 +309,119 @@ local function drawUnits(state, program)
 				y = math.max(0, y)
 			end
 			if isSphereInView(x, y, z, def.radius) then
-				gl.PushMatrix()
-				gl.Translate(x, y, z)
-				gl.Rotate(math.deg(math.atan2(state.uVX[id], state.uVZ[id])), 0, 1, 0)
-				local team = state.outTeam[i]
-				local r, g, b = Spring.GetTeamColor(team)
-				gl.UnitShapeTextures(defID, true)
-				gl.Uniform(colorLocation, r or 1, g or 1, b or 1)
-				drawShape(defID, team, true)
-				gl.UnitShapeTextures(defID, false)
-				gl.PopMatrix()
+				count = count + 1
+				local unit = visibleUnits[count] or {}
+				visibleUnits[count] = unit
+				unit.x, unit.y, unit.z = x, y, z
+				unit.defID, unit.team = defID, state.outTeam[i]
+				unit.angle = math.deg(math.atan2(state.uVX[id], state.uVZ[id]))
+				unit.normalMap = def.customParams.normaltex or false
+				unit.tilt = nil
+				if not (def.canFly or def.floatOnWater or def.isBuilding) then
+					local nx, ny, nz = Spring.GetGroundNormal(x, z)
+					if ny < 0.9999 then
+						unit.tilt, unit.axisX, unit.axisZ = math.deg(math.acos(ny)), nz, -nx
+					end
+				end
+				local distanceSq = (x - cx) ^ 2 + (y - cy) ^ 2 + (z - cz) ^ 2
+				unit.shadow = y >= 0 and distanceSq < (def.radius * 110) ^ 2
+				castShadows = castShadows or unit.shadow
 			end
 		end
 	end
+	return count, castShadows
+end
+
+local function drawModels(count, shadows)
+	local currentNormal
+	for i = 1, count do
+		local unit = visibleUnits[i]
+		if not shadows or unit.shadow then
+			gl.PushMatrix()
+			gl.Translate(unit.x, unit.y, unit.z)
+			if unit.tilt then
+				gl.Rotate(unit.tilt, unit.axisX, 0, unit.axisZ)
+			end
+			gl.Rotate(unit.angle, 0, 1, 0)
+			if not shadows then
+				local r, g, b = Spring.GetTeamColor(unit.team)
+				gl.Uniform(uniforms.team, r or 1, g or 1, b or 1)
+				if currentNormal ~= unit.normalMap then
+					currentNormal = unit.normalMap
+					local bound = currentNormal and gl.Texture(2, currentNormal)
+					gl.Uniform(uniforms.hasNormal, bound and 1 or 0)
+				end
+			end
+			gl.UnitShapeTextures(unit.defID, true)
+			drawShape(unit.defID, unit.team, true)
+			gl.UnitShapeTextures(unit.defID, false)
+			gl.PopMatrix()
+		end
+	end
+end
+
+local function drawMask(count)
+	gl.Clear(GL.COLOR_BUFFER_BIT, 0, 0, 0, 0)
+	gl.LoadMatrix("view")
+	drawModels(count, true)
+end
+
+-- Merge silhouettes before compositing. Overlapping parts must not darken
+-- the ground twice, and projected shadows must never erase another model.
+local function drawShadows(count, strength)
+	shadowMask = shadowMask
+		or gl.CreateTexture(math.ceil(width / 2), math.ceil(height / 2), {
+			fbo = true,
+			min_filter = GL.LINEAR,
+			mag_filter = GL.LINEAR,
+			wrap_s = GL.CLAMP_TO_EDGE,
+			wrap_t = GL.CLAMP_TO_EDGE,
+		})
+	if not shadowMask or not gl.Texture(4, "$heightmap") then
+		return
+	end
+	gl.DepthTest(false)
+	gl.DepthMask(false)
+	gl.Uniform(uniforms.shadowPass, 1)
+	gl.RenderToTexture(shadowMask, drawMask, count)
+	gl.Texture(4, false)
+	gl.Uniform(uniforms.shadowPass, -strength)
+	gl.Texture(3, shadowMask)
+	gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
+	gl.TexRect(-1, -1, 1, 1, 0, 0, 1, 1)
+	gl.Blending(false)
+	gl.Texture(3, false)
+	gl.Uniform(uniforms.shadowPass, 0)
+end
+
+---@param state PipHistoryView
+---@param program integer
+local function drawUnits(state, program)
+	local count, castShadows = collectUnits(state)
+	if count == 0 then
+		return
+	end
+	gl.Blending(false)
+	gl.Culling(false)
+	gl.UseShader(program)
+	local sx, sy, sz = gl.GetSun()
+	gl.UniformMatrix(uniforms.viewInv, "viewinverse")
+	gl.Uniform(uniforms.sun, sx, sy, sz)
+	local strength = math.min(0.42, gl.GetSun("shadowDensity", "unit") * 0.4)
+	if castShadows and sy > 0 and strength > 0 then
+		gl.UniformMatrix(uniforms.viewProj, "viewprojection")
+		drawShadows(count, strength)
+	end
+	gl.Uniform(uniforms.ambient, gl.GetSun("ambient", "unit"))
+	gl.Uniform(uniforms.sunlight, gl.GetSun("diffuse", "unit"))
+	gl.Uniform(uniforms.specular, gl.GetSun("specular", "unit"))
+	gl.Texture(5, "$reflection")
+	gl.DepthTest(GL.LEQUAL)
+	gl.DepthMask(true)
+	drawModels(count, false)
 	gl.UseShader(0)
+	gl.Texture(5, false)
+	gl.Texture(2, false)
 	gl.Culling(false)
 	gl.Blending(true)
 	gl.DepthMask(false)
