@@ -11,9 +11,11 @@ Rewatch a fight from any angle while spectating a match or watching a replay. Th
 
 The minimap, recent chat and the watched team's resource bars follow the 3D timeline. In two-sided matches, the Spectator HUD follows it too. A dash means no data was recorded.
 
+White rings mark free metal spots and green rings mark free geothermal vents. Both follow the timeline and your spot display settings.
+
 ## Limitations
 
-The player list, audio and full chat history stay live. Messages you send go to the current session. Moving the camera can reveal terrain changes from later in the match.
+Rewind mutes game and UI sounds, including chat alerts. Music keeps playing. The player list and full chat history stay live. Messages you send go to the current session. Moving the camera can reveal terrain changes from later in the match.
 
 Unit animations and shield charge are recorded for up to five minutes. Some units may appear static, and some shots may be missing or approximate.
 

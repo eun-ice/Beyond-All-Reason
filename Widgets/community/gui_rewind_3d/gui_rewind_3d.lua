@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.5.1",
+		version = "0.5.2",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -263,7 +263,49 @@ local function restoreMinimap()
 	end
 end
 
+---@class (private) RewindSpot
+---@field x number
+---@field z number
+---@field geo boolean
+---@field size number
+---@field value number
+---@field radiusSq number
+---@field occupied boolean?
+
+local spots = {
+	list = {}, ---@type RewindSpot[]
+	cells = {}, ---@type table<integer, RewindSpot[]>
+	rings = {}, ---@type table<boolean, integer>
+}
+
+local muted = {} ---@type table<string, integer>
+
+local function muteChannel(key)
+	local volume = Spring.GetConfigInt(key, 100)
+	if volume and volume > 0 then
+		muted[key] = volume
+		Spring.SetConfigInt(key, 0, true)
+	end
+end
+
+local function muteLiveSounds()
+	muteChannel("snd_volgeneral")
+	muteChannel("snd_volunitreply")
+	muteChannel("snd_volui")
+	muteChannel("snd_volbattle")
+end
+
+local function restoreSounds()
+	for key, volume in pairs(muted) do
+		if Spring.GetConfigInt(key, 100) == 0 then
+			Spring.SetConfigInt(key, volume, true)
+		end
+		muted[key] = nil
+	end
+end
+
 local function close()
+	restoreSounds()
 	restoreMinimap()
 	restoreTopbar()
 	restoreChat()
@@ -1356,6 +1398,7 @@ local function toggle()
 	frame = math.max(first, last - 10 * fps)
 	rate = 0
 	view = history.newView(store)
+	muteLiveSounds()
 	syncMinimap()
 	useTopbar()
 	-- Terrain already contains shadows from the live frame when DrawPreDecals runs.
@@ -1391,6 +1434,11 @@ function widget:Shutdown()
 	if shader then
 		gl.DeleteShader(shader)
 	end
+	for _, ring in pairs(spots.rings) do
+		if ring > 0 then
+			gl.DeleteList(ring)
+		end
+	end
 	if sphereList then
 		gl.DeleteList(sphereList)
 	end
@@ -1422,6 +1470,8 @@ function widget:Update(dt)
 		close()
 		return
 	end
+	-- BAR's Battle Volume Controller recalculates the channel on zoom and damage.
+	muteChannel("snd_volbattle")
 	useTopbar()
 	first, last = startFrame, endFrame
 	frame = math.max(first, math.min(last, frame + rate * dt * fps))
@@ -1475,6 +1525,8 @@ local function drawFeatures(state)
 end
 
 ---@class (private) RewindUnitDef
+---@field extractsMetal number?
+---@field needGeo boolean?
 ---@field speed number
 ---@field canAttack boolean
 ---@field canFly boolean
@@ -1698,6 +1750,136 @@ local function addShield(x, y, z, def, charge)
 	shield.anchor = not (def.canFly or def.floatOnWater)
 end
 
+-- Index each spot by the cells that can contain its extractor. The live
+-- occupancy queries in Metalspots and Geothermalspots would reveal later builds.
+local function indexSpots(source, geo)
+	for _, raw in ipairs(source or {}) do
+		local x, z = raw.ventX or raw.x, raw.ventZ or raw.z
+		local size = geo and 1 or 0.77 + math.abs((raw.maxX - raw.minX) * (raw.maxZ - raw.minZ)) / 10000
+		local value = geo and 0 or raw.worth / 1000
+		if geo or (size < 4 and value > 0.001 and value < 15) then
+			local radius = geo and 110 or Game.extractorRadius * 1.2 * size
+			local spot = { x = x, z = z, geo = geo, size = size, value = value, radiusSq = radius * radius }
+			spots.list[#spots.list + 1] = spot
+			for i = math.floor((x - radius) / 256), math.floor((x + radius) / 256) do
+				for j = math.floor((z - radius) / 256), math.floor((z + radius) / 256) do
+					local key = i * 65536 + j
+					local cell = spots.cells[key] or {}
+					spots.cells[key] = cell
+					cell[#cell + 1] = spot
+				end
+			end
+		end
+	end
+end
+
+local function spotOpacity(api)
+	if not api or (api.getMetalViewOnly and api.getMetalViewOnly() and Spring.GetMapDrawMode() ~= "metal") then
+		return 0
+	end
+	return api.getOpacity and api.getOpacity() or 0.5
+end
+
+local function prepareSpots()
+	local finder = WG.resource_spot_finder
+	local metal = finder and not finder.isMetalMap and (finder.allMetalSpots or finder.metalSpotsList)
+	local geo = finder and (finder.allGeoSpots or finder.geoSpotsList)
+	if spots.metal ~= metal or spots.geo ~= geo then
+		spots.metal, spots.geo = metal, geo
+		spots.list, spots.cells = {}, {}
+		indexSpots(metal, false)
+		indexSpots(geo, true)
+		sceneFrame = nil
+	end
+	if #spots.list == 0 then
+		return
+	end
+	local mexAlpha = spotOpacity(WG.metalspots)
+	local geoAlpha = spotOpacity(WG.geothermalspots)
+	local values = mexAlpha > 0 and WG.metalspots.getShowValue and WG.metalspots.getShowValue()
+	local multiplier = values and select(7, Spring.GetTeamInfo(Spring.GetLocalTeamID(), false))
+	if spots.mexAlpha ~= mexAlpha or spots.geoAlpha ~= geoAlpha or spots.multiplier ~= multiplier then
+		spots.mexAlpha, spots.geoAlpha, spots.multiplier = mexAlpha, geoAlpha, multiplier
+		sceneFrame = nil
+	end
+end
+
+local function occupySpot(x, z, geo)
+	local cell = spots.cells[math.floor(x / 256) * 65536 + math.floor(z / 256)] ---@type RewindSpot[]?
+	if cell then
+		for _, spot in ipairs(cell) do
+			if spot.geo == geo and (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= spot.radiusSq then
+				spot.occupied = true
+			end
+		end
+	end
+end
+
+local function ringArc(start, step, geo)
+	local detail = geo and 13 or 6
+	local inner, outer = geo and 3 or 1.8, geo and 3.32 or 1.98
+	for i = 0, detail do
+		local a = start + step * (geo and 0.82 or 0.62) * i / detail
+		local b = a + (geo and 0 or step * 0.28)
+		gl.Vertex(math.sin(b) * inner, 0, math.cos(b) * inner)
+		gl.Vertex(math.sin(a) * outer, 0, math.cos(a) * outer)
+	end
+end
+
+local function makeRing(geo)
+	local pieces = geo and 3 or 8
+	local step = 2 * math.pi / pieces
+	for i = 1, pieces do
+		gl.BeginEnd(GL.TRIANGLE_STRIP, ringArc, i * step, step, geo)
+	end
+end
+
+local function drawSpots()
+	if #spots.list == 0 then
+		return
+	end
+	gl.DepthTest(GL.LEQUAL)
+	gl.DepthMask(false)
+	gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
+	gl.Culling(false)
+	gl.Texture(false)
+	for _, spot in ipairs(spots.list) do
+		local geo = spot.geo
+		local alpha = geo and spots.geoAlpha or spots.mexAlpha
+		if not spot.occupied and alpha > 0 then
+			local x, z = spot.x, spot.z
+			local y = getGroundHeight(x, z) + (geo and 2 or 5)
+			if isSphereInView(x, y, z, 90 * spot.size) then
+				local ring = spots.rings[geo] or gl.CreateList(makeRing, geo)
+				spots.rings[geo] = ring
+				gl.PushMatrix()
+				gl.Translate(x, y, z)
+				gl.Color(geo and 0.7 or 1, 1, geo and 0.7 or 1, alpha)
+				for dir = -1, 1, 2 do
+					local radius = (24 + dir * 2) * spot.size
+					gl.PushMatrix()
+					gl.Rotate(math.deg(frame * 0.005 * dir), 0, 1, 0)
+					gl.Scale(radius * dir, 1, radius)
+					if ring > 0 then
+						gl.CallList(ring)
+					else
+						makeRing(geo)
+					end
+					gl.PopMatrix()
+				end
+				if not geo and spots.multiplier then
+					gl.Color(1, 1, 1, 1)
+					gl.Billboard()
+					gl.Text(string.format("%.1f", spot.value * spots.multiplier), 0, 0, 16, "co")
+				end
+				gl.PopMatrix()
+			end
+		end
+		spot.occupied = false
+	end
+	gl.Color(1, 1, 1, 1)
+end
+
 ---@param state PipHistoryView
 local function collectUnits(state)
 	local cx, cy, cz = Spring.GetCameraPosition()
@@ -1710,6 +1892,9 @@ local function collectUnits(state)
 		local def = UnitDefs[defID] ---@type RewindUnitDef?
 		if def and state.outFlags[i] % (2 * history.F_RADAR) < history.F_RADAR then
 			local x, z = state.outX[i], state.outZ[i]
+			if def.needGeo or (def.extractsMetal or 0) > 0 then
+				occupySpot(x, z, def.needGeo == true)
+			end
 			local y = getGroundHeight(x, z) ---@type number
 			if def.canFly then
 				y = math.max(0, y) + def.wantedHeight
@@ -1924,6 +2109,7 @@ end
 ---@param program integer
 local function drawScene(state, program)
 	local count, castShadows = collectUnits(state)
+	drawSpots()
 	gl.Blending(false)
 	gl.Culling(false)
 	gl.UseShader(program)
@@ -2112,6 +2298,7 @@ function widget:DrawPreDecals()
 		return
 	end
 	view.store:Want(frame)
+	prepareSpots()
 	local stationary = sameCamera()
 	if stationary and scene and sceneFrame == frame then
 		captured = true

@@ -93,6 +93,7 @@ local function setupViewer(recording, prepare)
 				return 0, 0
 			end,
 			TraceScreenRay = noop,
+			SetConfigInt = noop,
 			GetConfigInt = function(_, default)
 				return default
 			end,
@@ -723,6 +724,102 @@ describe("3D Rewind", function()
 		assert.same({ image1 = 3, image2 = 2, image3 = 2 }, copies)
 		widget:KeyPress(27)
 		assert.same({ image1 = true, image2 = true, image3 = true, image4 = true }, deleted)
+	end)
+
+	it("mutes live channels in memory through zoom changes and restores them on exit", function()
+		local volume = { snd_volgeneral = 64, snd_volunitreply = 32, snd_volui = 43, snd_volbattle = 71 }
+		local widget, state, graphics = setupViewer(nil, function(env)
+			env.Spring.GetConfigInt = function(key, default)
+				return volume[key] or default
+			end
+			env.Spring.SetConfigInt = function(key, value, overlay)
+				assert.is_true(overlay)
+				assert.is_not_nil(volume[key])
+				volume[key] = value
+			end
+		end)
+		assert.same({ snd_volgeneral = 0, snd_volunitreply = 0, snd_volui = 0, snd_volbattle = 0 }, volume)
+		volume.snd_volbattle = 42
+		widget:Update(0.2)
+		assert.equal(0, volume.snd_volbattle)
+		volume.snd_volui = 30
+		widget:KeyPress(27)
+		assert.same({ snd_volgeneral = 64, snd_volunitreply = 32, snd_volui = 30, snd_volbattle = 42 }, volume)
+		state.toggle()
+		graphics.CreateTexture = noop
+		widget:DrawPreDecals()
+		assert.equal(64, volume.snd_volgeneral)
+		state.toggle()
+		widget:Shutdown()
+		assert.equal(30, volume.snd_volui)
+	end)
+
+	it("uses recorded extractors for spot occupancy in both directions and respects map settings", function()
+		local recording = {
+			outId = { 12, 14 },
+			outDef = { 1, 2 },
+			outFlags = { 0, 0 },
+			outTeam = { 1, 1 },
+			outX = { 265, 1010 },
+			uVX = { [12] = 0, [14] = 0 },
+			uVZ = { [12] = 0, [14] = 0 },
+			outZ = { 300, 500 },
+			Materialize = function(self, f)
+				self.outCount = f > 910 and 2 or 0
+				return true
+			end,
+		}
+		local drawn, metalOnly = {}, false
+		local widget = setupViewer(recording, function(env)
+			env.Game.extractorRadius = 64
+			env.UnitDefs[1].extractsMetal = 0.001
+			env.UnitDefs[2] = { needGeo = true, radius = 30, isBuilding = true, customParams = {} }
+			env.WG.resource_spot_finder = {
+				allMetalSpots = { { x = 250, z = 300, minX = 230, maxX = 270, minZ = 280, maxZ = 320, worth = 2000 } },
+				allGeoSpots = { { x = 1000, z = 500 } },
+			}
+			env.WG.metalspots = {
+				getShowValue = function()
+					return true
+				end,
+				getMetalViewOnly = function()
+					return metalOnly
+				end,
+			}
+			env.WG.geothermalspots = {}
+			env.Spring.GetMapDrawMode = function()
+				return "normal"
+			end
+			env.Spring.GetLocalTeamID = function()
+				return 1
+			end
+			env.Spring.GetTeamInfo = function()
+				return 1, 0, false, false, "", 1, 1.5
+			end
+			env.gl.CreateList = function(_, geo)
+				return geo and 2 or 1
+			end
+			env.gl.CallList = function(id)
+				drawn[#drawn + 1] = id
+			end
+			env.gl.Text = function(value)
+				drawn[#drawn + 1] = value
+			end
+		end)
+		widget:DrawPreDecals()
+		assert.same({ 1, 1, "3.0", 2, 2 }, drawn)
+		drawn = {}
+		widget:MousePress(438, 48, 1)
+		widget:Update(1)
+		widget:DrawPreDecals()
+		assert.same({}, drawn)
+		widget:MousePress(366, 48, 1)
+		widget:Update(1)
+		widget:DrawPreDecals()
+		assert.same({ 1, 1, "3.0", 2, 2 }, drawn)
+		drawn, metalOnly = {}, true
+		widget:DrawPreDecals()
+		assert.same({ 2, 2 }, drawn)
 	end)
 
 	it("draws unchanged and historical features even without units", function()
