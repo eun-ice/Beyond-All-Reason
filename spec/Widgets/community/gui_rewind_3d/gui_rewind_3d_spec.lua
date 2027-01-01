@@ -400,23 +400,26 @@ describe("3D Rewind", function()
 		assert.equal(0, state.lists[1][13])
 	end)
 
-	it("stands in the learned stance when the pose ring wraps, or the static model when a piece cannot be cached", function()
-		local widget, state = setupAnimation()
-		widget:GameFrame(900)
-		state.time = 9900
-		widget:GameFrame(9900)
-		widget:DrawPreDecals()
-		assert.equal(0, state.static)
-		assert.equal(0, state.lists[1][13])
-		assert.near(32000 * 360 / 65536, state.angle, 1e-6)
-		widget, state = setupAnimation()
-		state.fail = 3
-		widget:GameFrame(900)
-		widget:DrawPreDecals()
-		assert.same({ 1 }, state.deleted)
-		assert.is_true(state.static > 0)
-		assert.same({}, state.lists)
-	end)
+	it(
+		"stands in the learned stance when the pose ring wraps, or the static model when a piece cannot be cached",
+		function()
+			local widget, state = setupAnimation()
+			widget:GameFrame(900)
+			state.time = 9900
+			widget:GameFrame(9900)
+			widget:DrawPreDecals()
+			assert.equal(0, state.static)
+			assert.equal(0, state.lists[1][13])
+			assert.near(32000 * 360 / 65536, state.angle, 1e-6)
+			widget, state = setupAnimation()
+			state.fail = 3
+			widget:GameFrame(900)
+			widget:DrawPreDecals()
+			assert.same({ 1 }, state.deleted)
+			assert.is_true(state.static > 0)
+			assert.same({}, state.lists)
+		end
+	)
 
 	it("discards pose history on loss of full vision and stops sampling", function()
 		local widget, state = setupAnimation()
@@ -495,6 +498,38 @@ describe("3D Rewind", function()
 		widget:DrawPreDecals()
 		assert.near(0, state.lists[3][9], 1e-6)
 		assert.near(1, state.lists[3][11], 1e-6)
+	end)
+
+	it("opens via a small spectator icon while selected, hides for players and returns on Esc", function()
+		local w, state, graphics, env = setupViewer(nil, function(e)
+			e.Spring.IsReplay = function()
+				return false
+			end
+		end)
+		state.toggle()
+		state.selected = 1
+		assert.is_false(w:IsAbove(20, 100))
+		assert.is_false(w:IsAbove(625, 35))
+		assert.is_true(w:IsAbove(600, 35))
+		assert.is_truthy(w:GetTooltip(600, 35):find("gui_rewind_3d.open"))
+		local vertices = 0
+		graphics.Vertex = function(x, y, z)
+			vertices = vertices + 1
+		end
+		graphics.Text = function()
+			error("no text on spectator button")
+		end
+		w:DrawScreen()
+		assert.equal(6, vertices)
+		assert.is_true(w:MousePress(600, 35, 1))
+		assert.is_true(w:IsAbove(550, 35))
+		assert.is_true(w:KeyPress(27))
+		assert.is_false(w:IsAbove(550, 35))
+		env.Spring.GetSpectatingState = function()
+			return false, false
+		end
+		assert.is_false(w:IsAbove(600, 35))
+		assert.is_false(w:MousePress(600, 35, 1))
 	end)
 
 	it("opens from the slot under the replay speed column unless units are selected", function()
@@ -1008,7 +1043,7 @@ describe("3D Rewind", function()
 		assert.equal(2, capturedHeights)
 		assert.same({ image1 = 3, image2 = 2, image3 = 2 }, copies)
 		widget:KeyPress(27)
-		assert.same({ image1 = true, image2 = true, image3 = true, image4 = true }, deleted)
+		assert.same({ image1 = true, image2 = true, image3 = true, image4 = true, image5 = true }, deleted)
 	end)
 
 	it("plays recorded shots, wet impacts and the announcer once when crossing their frame forwards", function()
@@ -1435,7 +1470,7 @@ describe("3D Rewind", function()
 		assert.same({ { 0, 0.25 } }, drawn)
 		recording.outBuild[1], drawn = 0.45, {}
 		widget:DrawPreDecals()
-		assert.same({ { 0.5, 0.45 } }, drawn)
+		assert.same({ { 0, 0.25 }, { 0.5, 0.45 } }, drawn)
 		recording.outBuild[1], recording.outHealth[1], drawn = 1, 100, {}
 		widget:DrawPreDecals()
 		assert.same({}, drawn)
@@ -1488,5 +1523,123 @@ describe("3D Rewind", function()
 		widget:MouseRelease()
 		widget:DrawPreDecals()
 		assert.equal(0, active)
+	end)
+	it("LIVE leaves both timelines, even from a prior PIP rewind", function()
+		local map = { active = true, shown = true, frame = 123, playing = true }
+		local widget = setupMinimap(map)
+		assert.is_true(widget:MousePress(814, 54, 1))
+		assert.is_false(map.active)
+		assert.is_false(widget:IsAbove(814, 54))
+	end)
+
+	it("samples solar and switchable doors off camera and interpolates after the unit disappears", function()
+		for _, flag in ipairs({ "solar", "onOffable", "isFactory", "armoredMultiple" }) do
+			local widget, state, _, env = setupAnimation()
+			local def = env.UnitDefs[1]
+			def.canAttack = false
+			if flag == "solar" then
+				def.customParams.solar = true
+			else
+				def[flag] = flag == "armoredMultiple" and 0.25 or true
+			end
+			widget:GameFrame(900)
+			state.time = 915
+			widget:GameFrame(915)
+			state.dead = true
+			widget:MousePress(438, 48, 1)
+			widget:Update(0.25)
+			widget:DrawPreDecals()
+			assert.near(7.5, state.lists[1][13], 1e-6)
+		end
+	end)
+
+	it("replays EMP, stun and recovery at the recorded tick, without live health queries", function()
+		local widget, state, gl, env = setupAnimation()
+		local damage, bars, seconds = 0, {}, nil
+		env.Spring.GetUnitHealth = function()
+			assert.is_false(state.dead == true)
+			return 75, 100, damage
+		end
+		env.Spring.GetUnitIsStunned = function()
+			return true, damage >= 100
+		end
+		gl.MultiTexCoord = function(idx, _, time)
+			if idx == 2 and time > 0 then
+				seconds = time
+			end
+		end
+		gl.Color = function(level, kind, blue)
+			if blue == 0 then
+				bars[#bars + 1] = { kind, level }
+			end
+		end
+		widget:GameFrame(897)
+		damage = 25
+		widget:UnitParalyzeDamageHealthbars(12, 1)
+		widget:GameFrame(900)
+		damage = 150
+		widget:GameFrame(903)
+		damage = 0
+		widget:GameFrame(906)
+		state.dead = true
+		widget:DrawPreDecals()
+		assert.same({ { 0.25, 0.25 } }, bars)
+		bars = {}
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.same({ { 0.75, 1 } }, bars)
+		assert.equal(20, seconds)
+		bars = {}
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.same({}, bars)
+	end)
+
+	it("reconstructs nano flight from the recorded emitter after seeking backwards", function()
+		local widget, state, gl, env = setupAnimation()
+		local emitted = {}
+		env.UnitDefs[1].buildSpeed = 50
+		env.Spring.GetUnitIsBuilding = function()
+			assert.is_false(state.dead == true)
+			return 3
+		end
+		env.Spring.GetUnitCurrentBuildPower = function()
+			return 1
+		end
+		env.Spring.GetUnitNanoPieces = function()
+			return { 1 }
+		end
+		env.Spring.GetUnitPiecePosDir = function()
+			return 10, 20, 30
+		end
+		env.Spring.GetUnitPosition = function()
+			return 50, 23, 80, 100, 20, 30
+		end
+		env.Spring.GetUnitTeam = function()
+			return 1
+		end
+		env.Spring.GetUnitRadius = function()
+			return 10
+		end
+		gl.Vertex = function(x, y, z)
+			if z and z > 15 then
+				emitted[#emitted + 1] = { x, y, z }
+			end
+		end
+		widget:GameFrame(897)
+		state.dead = true
+		widget:DrawPreDecals()
+		assert.equal(16, #emitted)
+		local old = emitted
+		emitted = {}
+		widget:MousePress(438, 48, 1)
+		widget:Update(1)
+		widget:DrawPreDecals()
+		assert.same({}, emitted)
+		widget:MousePress(366, 48, 1)
+		widget:Update(1)
+		widget:DrawPreDecals()
+		assert.same(old, emitted)
 	end)
 end)

@@ -2,8 +2,6 @@
   "en": {
     "open": "3D Rewind",
     "button": "3D",
-    "exit": "Exit",
-    "replay": "REPLAY",
     "live": "LIVE",
     "vision": "Switch to full spectator vision to rewind.",
     "history": "3D Rewind needs the Picture-in-Picture minimap with history enabled.",
@@ -14,13 +12,11 @@
     "back": "Play backwards",
     "pause": "Pause rewind",
     "play": "Play forwards",
-    "close": "Return to the current view"
+    "close": "Return to the current view and live minimap"
   },
   "de": {
     "open": "3D-Rückblick",
     "button": "3D",
-    "exit": "Zurück",
-    "replay": "REPLAY",
     "live": "LIVE",
     "vision": "Für den Rückblick zur vollständigen Zuschauersicht wechseln.",
     "history": "Der 3D-Rückblick benötigt die Bild-in-Bild-Minimap mit aktivierter Aufzeichnung.",
@@ -31,6 +27,6 @@
     "back": "Rückwärts abspielen",
     "pause": "Rückblick pausieren",
     "play": "Vorwärts abspielen",
-    "close": "Zur aktuellen Ansicht zurückkehren"
+    "close": "Zur aktuellen Ansicht und Live-Minimap wechseln"
   }
 }

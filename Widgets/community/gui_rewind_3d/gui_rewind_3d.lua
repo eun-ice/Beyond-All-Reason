@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.8.0",
+		version = "0.9.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -63,12 +63,16 @@ local width, height, vpx, vpy = Spring.GetViewGeometry()
 local left, bottom, scale = 0, 0, 1 ---@type number, number, number
 local frame, first, last, rate = 0, 0, 0, 0 ---@type number, number, number, number
 local dragging, captured = false, false
-local title, exitLabel, sourceLabel
+local title, liveLabel
 local fps = Game.gameSpeed
 local panelWidth, panelHeight = 590, 72
 local trackLeft, trackRight = 146, 476
--- Screen pixels of the closed button, in the slot under the replay speed column.
-local tab = { right = 0, bottom = 0, top = 0 }
+local tab = { left = 0, right = 0, bottom = 0, top = 0 }
+
+function tab.visible()
+	-- Only the replay tab shares its slot with the order menu.
+	return not replay or Spring.GetSelectedUnitsCount() == 0
+end
 
 -- Save the historical scene under live overlays before their DrawScreen calls.
 local panels = { vote = {}, stats = {} }
@@ -229,7 +233,7 @@ local function fullView()
 end
 
 -- Only PIP 0 is the minimap. A different PIP may be feeding the shared log.
-local minimap
+local minimap ---@type table?
 
 local function syncMinimap()
 	local pip = WG.pip0
@@ -740,10 +744,17 @@ local function resize()
 	local uiScale = Spring.GetConfigFloat("ui_scale", 1)
 	scale = math.min(width / (panelWidth + 16), math.max(0.82, height / 900) * uiScale)
 	left, bottom = (width - panelWidth * scale) / 2, 24 * scale
-	-- Replay buttons anchors pause at 14.5% of the screen height, in rows of 3.3%.
-	tab.right = math.floor(width * 0.037 * uiScale + 0.5)
-	tab.top = math.floor(height * 0.145 + 0.5)
-	tab.bottom = math.floor(height * (0.145 - 0.033 * uiScale) + 0.5)
+	if replay then
+		-- Replay buttons anchors pause at 14.5% of the screen height, in rows of 3.3%.
+		tab.right = math.floor(width * 0.037 * uiScale + 0.5)
+		tab.top = math.floor(height * 0.145 + 0.5)
+		tab.bottom = math.floor(height * (0.145 - 0.033 * uiScale) + 0.5)
+	else
+		tab.left = math.floor(width / 2 - 19 * scale)
+		tab.right = width - tab.left
+		tab.bottom = math.floor(bottom)
+		tab.top = math.floor(bottom + 30 * scale)
+	end
 	tab.font = nil
 	releaseTexture()
 end
@@ -1029,6 +1040,27 @@ local function createEffectShader()
 					color = vec4((vec3(core) + tint.rgb * halo) * tint.a * fade, 0.0);
 					return;
 				}
+				if (age > 1.0) {
+					// Intersect a rotating nano cube in view space, without a geometry shader.
+					float c = cos(age), s = sin(age);
+					vec3 axis = vec3(c, s, 0.0);
+					vec3 ray = vec3(-0.6 * s, 0.6 * c, 0.8);
+					vec3 p = mat3(axis, cross(ray, axis), ray) * vec3(uv * 3.0, 0.0);
+					vec3 inv = 1.0 / max(abs(ray), vec3(0.001));
+					vec3 center = -p * sign(ray) * inv;
+					vec3 near = center - inv, far = center + inv;
+					float entry = max(max(near.x, near.y), near.z);
+					float glow = 0.18 * exp(-4.0 * dot(uv, uv));
+					vec3 light = tint.rgb * glow;
+					if (entry < min(min(far.x, far.y), far.z)) {
+						vec3 face = abs(p + ray * entry);
+						float edge = max(max(min(face.x, face.y), min(face.y, face.z)), min(face.z, face.x));
+						light += tint.rgb * (0.18 + 0.33 * face.z) + 0.8 * smoothstep(0.63, 0.94, edge);
+						glow += 0.38;
+					}
+					color = vec4(light * tint.a, glow * tint.a);
+					return;
+				}
 				vec2 p = uv * 6.0 + vec2(0.0, age * 4.0);
 				float r = length(uv) + 0.06 * sin(p.x + sin(p.y)) * sin(p.y * 1.6);
 				float plume = (1.0 - smoothstep(0.18, 0.94, r)) * (1.0 - age);
@@ -1181,7 +1213,7 @@ local function createStatusShader()
 			uniform sampler2D terrain;
 			out vec3 normal, toEye;
 			out vec2 uv;
-			out vec4 data;
+			out vec4 data, glyph;
 			void main() {
 				vec4 origin = gl_MultiTexCoord1;
 				if (origin.w > 0.0) {
@@ -1192,12 +1224,18 @@ local function createStatusShader()
 				origin.y += size.z;
 				vec4 eye = gl_ModelViewMatrix * vec4(origin.xyz, 1.0);
 				data = gl_Color;
+				glyph = gl_MultiTexCoord2;
 				uv = gl_Vertex.xy;
 				normal = mat3(gl_ModelViewMatrix) * gl_Vertex.xyz;
 				if (size.y == 0.0) {
 					eye.xyz += normal * size.x;
 				} else {
-					eye.xy += uv * size.xy + vec2(0.0, size.w);
+					// Leave room to the left for two digits, the suffix and the type icon.
+					float pad = glyph.x > 0.0 ? 3.6 * size.y : 0.0;
+					uv.x = mix(-2.0 * size.x - pad, 0.0, 0.5 + 0.5 * uv.x);
+					eye.xy += vec2(size.x + uv.x, uv.y * size.y + size.w);
+					uv.x = (uv.x + 2.0 * size.x) / size.y;
+					glyph.w = 2.0 * size.x / size.y;
 				}
 				toEye = -eye.xyz;
 				gl_Position = gl_ProjectionMatrix * eye;
@@ -1207,8 +1245,16 @@ local function createStatusShader()
 			#version 150 compatibility
 			in vec3 normal, toEye;
 			in vec2 uv;
-			in vec4 data;
+			in vec4 data, glyph;
+			uniform sampler2D healthbartexture;
+			uniform int hasAtlas;
 			out vec4 color;
+
+			// Same 16x16 atlas and glyph spacing as HealthbarsGL4.geom, with historical inputs.
+			vec4 tile(vec2 cell, vec2 coord) {
+				vec2 p = (cell + clamp(coord, 0.01, 0.99)) / 16.0;
+				return texture(healthbartexture, vec2(p.x, 1.0 - p.y));
+			}
 			void main() {
 				float level = data.r;
 				if (data.b > 0.5) {
@@ -1220,31 +1266,59 @@ local function createStatusShader()
 					color = vec4(tint, alpha * (0.74 + 0.52 * grain) * data.a);
 					return;
 				}
-				vec2 p = vec2(uv.x * 0.5 + 0.5, uv.y);
-				vec2 border = min(p, 1.0 - p) * vec2(5.7, 1.0);
-				if (border.x + border.y < 0.16) discard;
-				vec3 rgb = vec3(0.23 - 0.15 * p.y);
-				float opacity = 0.82;
-				if (min(border.x, border.y) >= 0.13 && p.x < 0.023 + level * 0.954) {
-					rgb = clamp(vec3(2.0 - 2.0 * level, 2.0 * level, 0.0), 0.0, 1.0);
-					if (data.g > 0.25) {
-						bool shield = data.g > 0.75;
-						float stripe = shield ? abs(p.y - 0.5) : p.y;
-						float pattern = fract(p.x * 8.0 + stripe * 0.48);
-						rgb = shield ? vec3(0.13, 0.99, 0.84) : vec3(1.0, 0.88, 0.05);
-						rgb *= 0.56 + 0.44 * smoothstep(0.05, 0.33, pattern);
+				bool hp = data.g < 0.125;
+				bool emp = !hp && data.g < 0.375;
+				bool build = !hp && !emp && data.g < 0.625;
+				bool stun = data.g > 0.625 && data.g < 0.875;
+				float row = hp ? 1.0 : (emp ? 9.0 : (build ? 15.0 : (stun ? 13.0 : 5.0)));
+				if (uv.x < 0.0) {
+					float x = -uv.x;
+					if (!hp && x < 1.0) {
+						color = tile(vec2(1.0, row), vec2(1.0 - x, uv.y));
+					} else {
+						x -= hp ? 0.0 : 1.0;
+						float value = stun ? glyph.y : floor(level * 100.0 + 0.001);
+						float digit = stun ? 14.0 : 11.0;
+						if (x > 1.55) {
+							if (value < 10.0 || x > 2.5) discard;
+							digit = floor(value / 10.0);
+							x -= 1.5;
+						} else if (x > 0.85) {
+							digit = mod(value, 10.0);
+							x -= 0.8;
+						}
+						color = tile(vec2(0.0, digit), vec2(1.0 - x, uv.y));
 					}
-					rgb *= 0.55 + 0.6 * p.y;
-					opacity = 1.0;
+					color.a *= glyph.x;
+					return;
 				}
-				color = vec4(rgb, opacity * data.a);
+				vec2 edge = min(uv, vec2(glyph.w, 1.0) - uv);
+				float corner = 0.18;
+				if (edge.x + edge.y < corner) discard;
+				float shade = mix(0.25, 0.1, uv.y) + (stun ? glyph.z : 0.0);
+				color = vec4(vec3(shade), 0.8 * data.a);
+				if (min(edge.x, edge.y) < corner || edge.x + edge.y < 2.6 * corner) return;
+				vec2 p = (uv - corner) / (vec2(glyph.w, 1.0) - 2.0 * corner);
+				if (p.x > level) return;
+				if (!hp && hasAtlas == 1) {
+					color = tile(vec2(3.0 + 9.0 * p.x, row), vec2(0.0, p.y));
+					color.a *= data.a;
+				} else {
+					vec3 rgb = vec3(1.0 - level, level, 0.0) / max(level, 1.0 - level);
+					if (build) rgb = vec3(1.0, 0.86, 0.05);
+					else if (stun || emp) rgb = vec3(0.55, 0.6, 1.0);
+					else if (!hp) rgb = vec3(0.13, 0.99, 0.84);
+					color = vec4(rgb * (0.5 + 0.5 * p.y), data.a);
+				}
 			}
 		]],
-		uniformInt = { terrain = 4 },
+		uniformInt = { terrain = 4, healthbartexture = 0 },
 	})
 	if not statusShader or statusShader == 0 then
 		Spring.Echo(gl.GetShaderLog())
 		statusShader = nil
+	else
+		uniforms.hasAtlas = gl.GetUniformLocation(statusShader, "hasAtlas")
 	end
 end
 
@@ -1262,7 +1336,8 @@ local function createShader()
 			uniform float anchor;
 			out vec2 uv;
 			out vec3 normal, tangent, toEye;
-			out float occlusion;
+			out float occlusion, terrainShade;
+			uniform float hasTerrain;
 
 			float ground(vec2 pos) {
 				vec2 size = vec2(textureSize(terrain, 0));
@@ -1291,8 +1366,15 @@ local function createShader()
 					gl_Position = viewProj * vec4(pos.x, ground(pos) + 0.6, pos.y, 1.0);
 					return;
 				}
-				relative = (viewInv * eye).xyz - origin.xyz;
+				vec3 world = (viewInv * eye).xyz;
+				relative = world - origin.xyz;
 				relative.y -= offset;
+				terrainShade = 0.0;
+				if (hasTerrain > 0.0) {
+					vec2 texel = (world.xz / 8.0 + 0.5) / vec2(textureSize(terrain, 0));
+					vec2 field = textureLod(terrain, texel, 0.0).rg;
+					terrainShade = field.g * (1.0 - smoothstep(40.0, 180.0, world.y - field.r));
+				}
 				modelHeight = max(origin.w, 1.0);
 				mat3 toWorld = mat3(viewInv) * gl_NormalMatrix;
 				normal = toWorld * gl_Normal;
@@ -1307,14 +1389,14 @@ local function createShader()
 			#version 150 compatibility
 			uniform sampler2D diffuse, material, normalMap, mask;
 			uniform samplerCube environment;
-			uniform vec4 team; // w is zero for scenery
+			uniform vec4 team; // w is 1 for units, 0 for scenery and -1 for rocks
 			uniform vec3 sun, ambient, sunlight, specular;
 			uniform vec4 tonemap; // BAR's curve coefficients A to D
 			uniform vec4 grade; // curve coefficient E, environment ambient, sun and exposure multipliers
 			uniform float shadowPass, hasNormal, selfShadow;
 			in vec2 uv;
 			in vec3 normal, tangent, toEye;
-			in float occlusion;
+			in float occlusion, terrainShade;
 			out vec4 color;
 			uniform vec4 origin;
 
@@ -1402,21 +1484,30 @@ local function createShader()
 				return 1.5 * lit * (tonemap.x * lit + tonemap.y) / (lit * (tonemap.z * lit + tonemap.w) + grade.x);
 			}
 
-			vec3 nanoframe(vec3 lit) {
+			// BAR cus_gl4 construction bands. Use the viewed frame for both the grid and pulse.
+			vec3 nanoframe(vec3 lit, vec3 n) {
 				float h = clamp(relative.y / modelHeight, 0.0, 1.0);
-				float progress = condition.x;
-				float beat = 0.5 + 0.5 * sin(gameFrame * 0.15);
-				float scan = 0.5 + 0.5 * cos(relative.y * 1.55 - gameFrame * 0.24);
-				vec3 energy = team.rgb * 0.93 + vec3(0.10, 0.20, 0.23);
-				vec3 cell = relative / 8.0;
-				vec3 pixel = fwidth(cell);
-				vec3 toEdge = abs(fract(cell + 0.5) - 0.5) / max(pixel, vec3(0.001));
-				vec3 lines = (1.0 - smoothstep(vec3(0.0), vec3(1.0), toEdge)) * step(vec3(0.001), pixel);
-				float wire = max(max(lines.x, lines.y), lines.z) * (1.0 - smoothstep(0.4, 1.0, length(pixel)));
-				vec3 grid = energy * (0.25 + 0.32 * scan + 0.15 * beat) + wire * (0.33 + energy * 0.55);
-				float front = progress + 0.018 * sin(relative.x * 0.3 + gameFrame * 0.11);
-				float edge = 1.0 - smoothstep(0.0, 0.055, abs(h - front));
-				return mix(lit, grid, smoothstep(front - 0.07, front + 0.04, h)) + edge * (energy + 0.5);
+				float progress = clamp(condition.x, 0.0, 1.0);
+				float fade = smoothstep(0.0, 0.05, 1.0 - progress);
+				float pulse = 0.5 + 0.5 * sin(gameFrame * 0.15);
+				vec3 energy = team.rgb * (1.0 + 0.78 * pulse);
+				vec4 levels = pow(vec4(progress), vec4(3.0, 1.5, 0.7, 0.35));
+				float noise = patches(relative.xz * 0.08 + gameFrame * 0.005);
+				levels = mix(levels, vec4(noise), 0.05 * fade);
+				float bands = dot(max(vec4(0.0), 1.0 - 100.0 * abs(levels - h)), vec4(1.0));
+				vec3 world = origin.xyz + relative;
+				vec3 pixel = max(fwidth(world), vec3(0.001));
+				vec3 cell = abs(fract(world / 8.0 + 0.5) - 0.5) * 8.0 / pixel;
+				float wire = max(0.0, 1.0 - min(cell.x, min(cell.y, cell.z)));
+				wire *= smoothstep(-0.5, 1.0, 1.0 / dot(pixel, vec3(1.0))) * fade;
+				if (h > levels.w) {
+					lit = energy * (0.3 + 0.7 * smoothstep(-1.0, 1.0, dot(normalize(normal), sun)));
+				} else if (h > levels.z) {
+					lit = energy * max(0.3, dot(n, sun));
+				} else if (h > levels.y) {
+					lit = mix(lit, energy, smoothstep(levels.y, levels.z, h));
+				}
+				return mix(lit, energy, wire) + bands * fade + energy * wire * pulse;
 			}
 
 			void main() {
@@ -1442,21 +1533,27 @@ local function createShader()
 				}
 
 				vec4 texel = texture(diffuse, uv);
-				float painted = texel.a * team.a;
+				float painted = texel.a * max(team.a, 0.0);
 				vec3 base = mix(texel.rgb, team.rgb, painted);
 				vec3 eye = normalize(toEye);
 				float nearby = 1.0 - smoothstep(900.0, 3500.0, length(toEye));
 				vec3 soil = vec3(0.33, 0.30, 0.26);
-				vec3 surface = extra.rgb;
+				// Rock textures use legacy material channels, not unit emission and metalness.
+				vec3 surface = team.w < 0.0 ? vec3(0.0, 0.2, 0.6) : extra.rgb;
 				if (team.a > 0.0 && nearby > 0.0) {
 					if (mapScale.x > 0.0) soil = textureLod(mapPicture, origin.xz * mapScale, 2.0).rgb;
 					weather(base, surface, painted, soil, nearby);
 				}
 				// Scenery has no vertex AO encoded in its UVs.
-				float ao = mix(1.0, occlusion, team.a);
-				vec3 rgb = illuminate(base, surface, n, eye, ao);
+				float ao = mix(1.0, occlusion, max(team.a, 0.0));
+				vec3 rgb = illuminate(base, surface, n, eye, ao) * (1.0 - terrainShade);
+				if (team.w < 0.0) {
+					// Preserve the map's ore colour while keeping the shaded facets dark.
+					float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+					rgb = mix(rgb, vec3(luma), 0.32) * (0.29 + 0.55 * max(0.0, dot(n, sun)));
+				}
 				if (team.a > 0.0) {
-					if (condition.x < 1.0) rgb = nanoframe(rgb);
+					if (condition.x < 1.0) rgb = nanoframe(rgb, n);
 					rgb += vec3(1.0, 0.49, 0.21) * condition.z * 0.52;
 				}
 				for (int i = 0; i < burstCount; ++i) {
@@ -1506,6 +1603,7 @@ local function createShader()
 		"grade",
 		"selfShadow",
 		"hasNormal",
+		"hasTerrain",
 		"shadowPass",
 		"anchor",
 	}) do
@@ -1545,6 +1643,7 @@ local lastSample = -1
 ---@field defID integer
 ---@field distance number
 
+local builders, switchable, empWatch = {}, {}, {}
 local generators = {} ---@type table<integer, integer>
 local candidates = {} ---@type RewindCandidate[]
 local samples, births = {}, {}
@@ -1555,6 +1654,7 @@ local unpackPose = VFS.UnpackS16 ---@type fun(data: string, start: integer, coun
 
 local function clearPoses()
 	samples, candidates, births, generators = {}, {}, {}, {}
+	builders, switchable, empWatch = {}, {}, {}
 	poseStore, lastSample = nil, -1
 	motion.ticks, motion.anchors = {}, {}
 end
@@ -1704,6 +1804,13 @@ local function closer(a, b)
 	return a.distance < b.distance or (a.distance == b.distance and a.id < b.id)
 end
 
+function motion.hasDoors(def)
+	return def.customParams.solar
+		or def.isFactory
+		or def.onOffable
+		or (def.isBuilding and (def.armoredMultiple or 1) < 1)
+end
+
 -- Reuse the feeder's list instead of scanning the whole game every sample.
 -- In big battles prefer ground units and emplacements near the camera.
 local function selectUnits(store)
@@ -1714,7 +1821,7 @@ local function selectUnits(store)
 	end
 	local count = 0
 	-- Each tick retains this ID-to-definition mapping until the next scan.
-	generators = {}
+	generators, builders, switchable = {}, {}, {}
 	local xs, zs = store.tPrevX or store.tX, store.tPrevZ or store.tZ
 	for i = 1, store.liveCount do
 		local id = store.liveList[i]
@@ -1723,6 +1830,18 @@ local function selectUnits(store)
 		local x, z = xs[id], zs[id]
 		if def and def.customParams.shield_radius then
 			generators[id] = defID
+		end
+		if def and (def.buildSpeed or 0) > 0 then
+			builders[id] = defID
+		end
+		if not poseStore and Spring.GetUnitHealth then
+			local _, _, damage = Spring.GetUnitHealth(id)
+			if damage and damage > 0 then
+				empWatch[id] = defID
+			end
+		end
+		if def and motion.hasDoors(def) then
+			switchable[id] = defID
 		end
 		if x and z and def and not def.canFly and (def.speed > 0 or def.canAttack) and models[defID] ~= false then
 			count = count + 1
@@ -1742,7 +1861,68 @@ end
 function widget:UnitCreated(id)
 	if poseStore and fullView() then
 		births[id] = (births[id] or 0) % 32767 + 1
-		motion.anchors[id] = nil
+		motion.anchors[id], empWatch[id] = nil, nil
+	end
+end
+
+function widget:UnitStunned(id, defID, _, stunned)
+	if stunned and poseStore and fullView() then
+		empWatch[id] = defID
+	end
+end
+
+function widget:UnitParalyzeDamageHealthbars(id, defID)
+	if poseStore and fullView() then
+		empWatch[id] = defID
+	end
+end
+
+local function recordEMP(tick)
+	for id, defID in pairs(empWatch) do
+		local _, maximum, damage = Spring.GetUnitHealth(id)
+		if damage and damage > 0 and maximum > 0 and Spring.GetUnitDefID(id) == defID then
+			-- The first result also includes unfinished units. Only the second means stunned.
+			local _, stunned = Spring.GetUnitIsStunned(id)
+			tick.emp = tick.emp or {}
+			tick.emp[id] = (stunned and -damage or damage) / maximum
+		else
+			empWatch[id] = nil
+		end
+	end
+end
+
+-- Store one emission per working builder. The particles in flight are reconstructed from their launch frame.
+local nanoStride, maxStreams, maxFlight = 9, 128, 60
+local function recordNano(tick, previous)
+	local n = 0
+	local streams = previous and previous.streams
+	for id, defID in pairs(builders) do
+		local target = Spring.GetUnitIsBuilding(id)
+		if target and Spring.GetUnitDefID(id) == defID and (Spring.GetUnitCurrentBuildPower(id) or 0) > 0 then
+			local _, _, _, tx, ty, tz = Spring.GetUnitPosition(target, true)
+			local pieces = Spring.GetUnitNanoPieces(id)
+			local x, y, z
+			if pieces and #pieces > 0 then
+				x, y, z = Spring.GetUnitPiecePosDir(id, pieces[1 + (tick.frame / poseStep) % #pieces])
+			end
+			if not x then
+				_, _, _, x, y, z = Spring.GetUnitPosition(id, true)
+			end
+			if x and tx then
+				streams = streams or {}
+				streams[n + 1], streams[n + 2], streams[n + 3] = x, y, z
+				streams[n + 4], streams[n + 5], streams[n + 6] = tx, ty, tz
+				streams[n + 7], streams[n + 8] = Spring.GetUnitTeam(id), id
+				streams[n + 9] = math.min(45, math.max(6, (Spring.GetUnitRadius(target) or 15) * 0.55))
+				n = n + nanoStride
+				if n >= maxStreams * nanoStride then
+					break
+				end
+			end
+		end
+	end
+	if n > 0 then
+		tick.streams, tick.streamSize = streams, n
 	end
 end
 
@@ -1906,7 +2086,7 @@ function widget:GameFrame(f)
 	if not store or not store.liveList or not store.liveCount or not store.tDef or not store.tX or not store.tZ then
 		return
 	end
-	if not poseStore or f % 15 == 0 then
+	if not poseStore or f % motion.step == 0 then
 		selectUnits(store)
 	end
 	poseStore, lastSample = store, f
@@ -1914,7 +2094,10 @@ function widget:GameFrame(f)
 		motion.record(store, f)
 	end
 	local tick = { frame = f, generators = generators, charge = {} }
-	samples[(f / poseStep) % poseSlots] = tick
+	local slot = (f / poseStep) % poseSlots
+	recordEMP(tick)
+	recordNano(tick, samples[slot])
+	samples[slot] = tick
 	-- PIP has no shield history. Sample stationary generators too, independent
 	-- of the pose budget, and never query the live unit during playback.
 	for id, defID in pairs(generators) do
@@ -1952,6 +2135,21 @@ function widget:GameFrame(f)
 			end
 		end
 	end
+	-- Keep doors and pop-up weapons beyond the nearby pose budget, at the heading cadence.
+	if f % motion.step == 0 then
+		for id, defID in pairs(switchable) do
+			if not tick[id] and models[defID] ~= false and Spring.GetUnitDefID(id) == defID then
+				local model = models[defID]
+				if not model and compiled < 2 then
+					model = cacheModel(id, defID)
+					compiled = compiled + 1
+				end
+				if model then
+					tick[id] = recordPose(id, defID, model)
+				end
+			end
+		end
+	end
 	-- Types beyond the budget still get a model and a pose to stand in.
 	for i = maxUnits + 1, #candidates do
 		if compiled >= 2 then
@@ -1975,6 +2173,48 @@ local function sampleAt(f)
 	end
 	local tick = samples[(f / poseStep) % poseSlots]
 	return tick and tick.frame == f and tick or nil
+end
+
+-- Match BAR's four elmos per frame. Seeds stay fixed while scrubbing or playing backwards.
+local function drawNano(base)
+	local budget = 1600
+	for f = base, base - maxFlight, -poseStep do
+		local tick = sampleAt(f)
+		local streams = tick and tick.streams
+		if streams then
+			for i = 1, tick.streamSize, nanoStride do
+				local x, y, z = streams[i], streams[i + 1], streams[i + 2]
+				local dx, dy, dz = streams[i + 3] - x, streams[i + 4] - y, streams[i + 5] - z
+				local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+				local duration = math.max(6, math.min(maxFlight, distance / 4))
+				local age = frame - f
+				local spread = streams[i + 8]
+				if
+					age < duration + poseStep
+					and isSphereInView(x + dx / 2, y + dy / 2, z + dz / 2, distance / 2 + spread)
+				then
+					local r, g, b = Spring.GetTeamColor(streams[i + 6])
+					local seed = streams[i + 7] * 0.618034 + f * 0.754878
+					for j = 0, 3 do
+						local t = (age - j * poseStep / 4) / duration
+						if t >= 0 and t < 1 then
+							local a = seed + j * 0.56984
+							local radius = spread * t
+							local px = x + dx * t + ((a * 13.31) % 1 - 0.5) * radius * 2
+							local py = y + dy * t + ((a * 5.73) % 1 - 0.5) * radius
+							local pz = z + dz * t + ((a * 7.17) % 1 - 0.5) * radius * 2
+							gl.Color(r, g, b, math.min(1, 10 * (1 - t)))
+							impact(px, py, pz, 3.15 + 2.7 * (a % 1), 2 + 6.28 * (a % 1) + age * 0.09)
+							budget = budget - 1
+							if budget <= 0 then
+								return
+							end
+						end
+					end
+				end
+			end
+		end
+	end
 end
 
 local function poseAt(id, f)
@@ -2014,12 +2254,17 @@ local function applyPose(unit, id)
 	if not model or not poseStore or poseStore ~= WG.pipHistoryStore then
 		return
 	end
-	local f = math.floor(frame / poseStep) * poseStep
-	local from = poseAt(id, f)
+	local step = poseStep
+	local f = math.floor(frame / step) * step
+	local from, to = poseAt(id, f), poseAt(id, f + step)
+	if (not from or (not to and f % motion.step == 0)) and motion.hasDoors(UnitDefs[unit.defID]) then
+		step = motion.step
+		f = math.floor(frame / step) * step
+		from, to = poseAt(id, f), poseAt(id, f + step)
+	end
 	if not from then
 		return
 	end
-	local to = poseAt(id, f + poseStep)
 	if unit.from ~= from or unit.to ~= to then
 		unit.from, unit.to = from, to
 		unit.a = unpackPose(from, 1, -1)
@@ -2034,7 +2279,7 @@ local function applyPose(unit, id)
 	if b[1] ~= a[1] or b[2] ~= a[2] then
 		b = a
 	end
-	local t = (frame - f) / poseStep
+	local t = (frame - f) / step
 	unit.angle = (a[3] + t * ((b[3] - a[3] + 32768) % 65536 - 32768)) * 360 / 65536
 	unit.nx = ((1 - t) * a[4] + t * b[4]) / 32767
 	unit.nz = ((1 - t) * a[5] + t * b[5]) / 32767
@@ -2197,19 +2442,70 @@ local function createGroundShader()
 		fragment = [[
 			#version 150 compatibility
 			in vec2 uv;
-			uniform sampler2D imageTex, depthTex;
+			uniform sampler2D imageTex, depthTex, heights;
+			uniform mat4 inverseVP;
+			uniform vec4 sunlight; // xyz sun direction, w ground shadow strength
+			uniform int heightPass, clip01;
 			out vec4 color;
+
+			// The engine's shadow map also contains live units. Trace only the frozen terrain.
+			float terrainShade(float height) {
+				if (sunlight.w <= 0.0 || sunlight.y <= 0.0) return 0.0;
+				vec3 ray = sunlight.xyz / max(length(sunlight.xz), 0.05);
+				vec2 stepUV = ray.xz / (8.0 * vec2(textureSize(imageTex, 0)));
+				float shade = 0.0;
+				float distance = 8.0;
+				for (int i = 0; i < 40; ++i) {
+					vec2 pos = uv + stepUV * distance;
+					if (any(lessThan(pos, vec2(0.0))) || any(greaterThan(pos, vec2(1.0)))) break;
+					float occluder = textureLod(imageTex, pos, 0.0).r;
+					float excess = occluder - (height + ray.y * distance);
+					shade = max(shade, smoothstep(1.0, 4.0 + distance * 0.02, excess));
+					if (shade >= 1.0) break;
+					distance = distance * 1.06 + 8.0;
+				}
+				return shade * sunlight.w;
+			}
+
 			void main() {
 				color = texture(imageTex, uv);
-				gl_FragDepth = texture(depthTex, uv).r;
+				if (heightPass == 1) {
+					color.g = terrainShade(color.r);
+					gl_FragDepth = 0.0;
+					return;
+				}
+				float depth = texture(depthTex, uv).r;
+				gl_FragDepth = depth;
+				if (sunlight.w > 0.0 && depth < 1.0) {
+					float z = clip01 == 1 ? depth : depth * 2.0 - 1.0;
+					vec4 world = inverseVP * vec4(uv * 2.0 - 1.0, z, 1.0);
+					vec2 pos = (world.xz / world.w / 8.0 + 0.5) / vec2(textureSize(heights, 0));
+					color.rgb *= 1.0 - texture(heights, pos).g;
+				}
 			}
 		]],
-		uniformInt = { imageTex = 0, depthTex = 1 },
+		uniformInt = {
+			imageTex = 0,
+			depthTex = 1,
+			heights = 4,
+			clip01 = Platform and Platform.glSupportClipSpaceControl and 1 or 0,
+		},
 	})
+	if groundShader and groundShader ~= 0 then
+		uniforms.inverseVP = gl.GetUniformLocation(groundShader, "inverseVP")
+		uniforms.heightPass = gl.GetUniformLocation(groundShader, "heightPass")
+		uniforms.groundLight = gl.GetUniformLocation(groundShader, "sunlight")
+	else
+		Spring.Echo(gl.GetShaderLog())
+		groundShader = nil
+	end
 end
 
 function widget:SettingChanged(key)
-	if key:sub(1, 8) == "UnitIcon" then
+	if key == "Shadows" then
+		heightsDirty, sceneFrame = true, nil
+		groundCamera.vp = nil
+	elseif key:sub(1, 8) == "UnitIcon" then
 		sceneFrame = nil
 	end
 end
@@ -2270,7 +2566,7 @@ end
 
 function widget:LanguageChanged()
 	audio.detach()
-	title, exitLabel, sourceLabel = nil, nil, nil
+	title, liveLabel = nil, nil
 end
 
 function widget:Shutdown()
@@ -2345,44 +2641,72 @@ end
 
 -- Recoil draws features after our capture. Use the same feature ledger as PIP
 -- so reclaimed trees and wrecks appear only at the appropriate time.
-local function drawFeature(defID, id, entry)
-	local def = FeatureDefs[defID]
-	if not def or def.drawType ~= 0 then
+local rocks, scenery = { count = 0 }, { count = 0 }
+local featureGroups = {}
+for defID, def in pairs(FeatureDefs) do
+	if def.drawType == 0 then
+		local name = (def.name or ""):lower()
+		local stone = name:find("rock", 1, true) or name:find("boulder", 1, true) or name:find("stone", 1, true)
+		featureGroups[defID] = stone and not name:find("rocket", 1, true) and rocks or scenery
+	end
+end
+
+local function collectFeature(defID, id, entry)
+	local group = featureGroups[defID]
+	if not group then
 		return
 	end
+	local y
 	if entry then
-		local y = getGroundHeight(entry.x, entry.z)
-		if not isSphereInView(entry.x, y, entry.z, def.radius) then
+		y = getGroundHeight(entry.x, entry.z)
+		if not isSphereInView(entry.x, y, entry.z, FeatureDefs[defID].radius) then
 			return
 		end
-		gl.PushMatrix()
-		gl.Translate(entry.x, y, entry.z)
-		gl.Rotate(entry.heading * 360 / 65536, 0, 1, 0)
-	else
-		gl.PushMatrix()
-		gl.FeatureMultMatrix(id)
 	end
-	gl.FeatureShapeTextures(defID, true)
-	gl.FeatureShape(defID, gaiaTeam, true)
-	gl.FeatureShapeTextures(defID, false)
-	gl.PopMatrix()
+	group.count = group.count + 1
+	local item = group[group.count] or {}
+	group[group.count] = item
+	item.defID, item.id = defID, id
+	if entry then
+		item.x, item.y, item.z, item.angle = entry.x, y, entry.z, entry.heading * 360 / 65536
+	end
 end
 
 ---@param state PipHistoryView
-local function drawFeatures(state)
+local function collectFeatures(state)
+	rocks.count, scenery.count = 0, 0
+	if type(state.CollectFeatures) ~= "function" then
+		return
+	end
 	local known = state:CollectFeatures(frame)
 	local visibleFeatures = Spring.GetVisibleFeatures(-1, 0, false, false)
-	gl.Uniform(uniforms.team, 0, 0, 0, 0)
-	gl.Uniform(uniforms.hasNormal, 0)
 	for i = 1, #visibleFeatures do
 		local id = visibleFeatures[i]
 		if not known[id] then
-			drawFeature(Spring.GetFeatureDefID(id), id)
+			collectFeature(Spring.GetFeatureDefID(id), id)
 		end
 	end
 	for i = 1, state.featureCount do
 		local entry = state.features[i]
-		drawFeature(entry.defID, nil, entry)
+		collectFeature(entry.defID, nil, entry)
+	end
+end
+
+local function drawFeatures(group)
+	gl.Uniform(uniforms.team, 0, 0, 0, group == rocks and -1 or 0)
+	for i = 1, group.count do
+		local item = group[i]
+		gl.PushMatrix()
+		if item.id then
+			gl.FeatureMultMatrix(item.id)
+		else
+			gl.Translate(item.x, item.y, item.z)
+			gl.Rotate(item.angle, 0, 1, 0)
+		end
+		gl.FeatureShapeTextures(item.defID, true)
+		gl.FeatureShape(item.defID, gaiaTeam, true)
+		gl.FeatureShapeTextures(item.defID, false)
+		gl.PopMatrix()
 	end
 end
 
@@ -2395,6 +2719,10 @@ end
 ---@field floatOnWater boolean
 ---@field wantedHeight number
 ---@field isBuilding boolean
+---@field isFactory boolean?
+---@field onOffable boolean?
+---@field armoredMultiple number?
+---@field buildSpeed number?
 ---@field radius number
 ---@field customParams table<string, string>
 ---@field iconType string?
@@ -2424,6 +2752,7 @@ end
 ---@field height number
 ---@field seed number
 ---@field charge number?
+---@field emp number?
 ---@field distanceSq number
 ---@field health number
 ---@field build number
@@ -2794,6 +3123,7 @@ local function collectUnits(state)
 				unit.seed = (id * 0.61803398875) % 1
 				unit.health = (state.outHealth and state.outHealth[i] or 100) * 0.01
 				unit.build, unit.charge = build, charge
+				unit.emp = tick and tick.emp and tick.emp[id] or nil
 				unit.flash = state.flashes and state.flashes[id] or 0
 				local distanceSq = (x - cx) ^ 2 + (y - cy) ^ 2 + (z - cz) ^ 2
 				unit.distanceSq = distanceSq
@@ -2886,6 +3216,9 @@ end
 local function drawMask(count)
 	gl.Clear(GL.COLOR_BUFFER_BIT, 0, 0, 0, 0)
 	gl.LoadMatrix(groundCamera.view)
+	gl.Uniform(uniforms.anchor, 0)
+	drawFeatures(rocks)
+	drawFeatures(scenery)
 	drawModels(count, true)
 end
 
@@ -2927,27 +3260,49 @@ local function bar(level, kind, fade, size, h, offset, row)
 end
 
 -- Match the dimensions and visibility distances from BAR's Healthbars GL4.
-local function drawBars(count, baseSize, baseHeight, variable)
+local function drawBars(count, baseSize, baseHeight, variable, atlas)
 	for i = 1, count do
 		local unit = visibleUnits[i]
 		---@cast unit -nil
-		if unit.distanceSq < 3800 ^ 2 and (unit.health > 0 or unit.build < 1) then
-			local building = unit.build < 1
-			local hurt = not building and unit.health < 0.99
+		local def = UnitDefs[unit.defID]
+		---@cast def -nil
+		local params = def.customParams ---@type table
+		if unit.distanceSq < 3800 ^ 2 and not params.nohealthbars and (unit.health > 0 or unit.build < 1) then
+			local building = unit.build > 0 and unit.build < 1
+			local hurt = unit.health > 0 and unit.health < 0.99 and (not building or unit.health < unit.build - 0.03)
 			local shield = unit.charge and unit.charge < 0.99
-			if building or hurt or shield then
-				local fade = math.min(1, (3800 - math.sqrt(unit.distanceSq)) / 600)
+			local emp = unit.emp
+			if building or hurt or shield or emp then
+				local distance = math.sqrt(unit.distanceSq)
+				local fade = math.min(1, (3800 - distance) / 600)
+				local glyph = atlas and math.max(0, math.min(1, (3800 - distance * 3.5) / 600)) or 0
 				gl.MultiTexCoord(1, unit.x, unit.y, unit.z, groundHeights and unit.anchor and 1 or 0)
+				gl.MultiTexCoord(2, glyph, 0, 0, 0)
 				local size = baseSize * (variable and barScales[unit.defID] or 1)
 				local h = baseHeight * size
-				local offset = unit.height + 3 + 24 * size + (hurt and shield and h * 1.15 or 0)
+				local offset = (def.height or unit.height) + 3 + 24 * size
+				local row = 0
+				if hurt then
+					bar(unit.health, 0, fade, size, h, offset, row)
+					row = row + 1
+				end
 				if building then
-					bar(unit.build, 0.5, fade, size, h, offset, 0)
-				elseif hurt then
-					bar(unit.health, 0, fade, size, h, offset, 0)
+					bar(unit.build, 0.5, fade, size, h, offset, row)
+					row = row + 1
 				end
 				if shield then
-					bar(unit.charge, 1, fade, size, h, offset, hurt and 1 or 0)
+					bar(unit.charge, 1, fade, size, h, offset, row)
+					row = row + 1
+				end
+				if emp then
+					if emp < 0 then
+						local remaining = (-emp - 1) * (Game.paralyzeDeclineRate or 40)
+						local seconds = math.max(0, math.min(99, math.floor(remaining)))
+						gl.MultiTexCoord(2, glyph, seconds, frame % 10 > 4 and 0.5 or 0, 0)
+						bar(1, 0.75, fade, size, h, offset, row)
+					else
+						bar(math.min(0.999, emp), 0.25, fade, size, h, offset, row)
+					end
 				end
 			end
 		end
@@ -2981,7 +3336,11 @@ local function drawStatus(count)
 	local size = bars and bars.getScale and bars.getScale() or 1
 	local h = bars and bars.getHeight and bars.getHeight() or 0.9
 	local variable = not bars or not bars.getVariableSizes or bars.getVariableSizes()
-	gl.BeginEnd(GL.QUADS, drawBars, count, size, 4 * h, variable)
+	local atlas = gl.Texture(0, "LuaUI/Images/healtbars_exo4.tga")
+	gl.UniformInt(uniforms.hasAtlas, atlas and 1 or 0)
+	gl.BeginEnd(GL.QUADS, drawBars, count, size, 4 * h, variable, atlas)
+	gl.Texture(0, false)
+	gl.MultiTexCoord(2, 0, 0, 0, 1)
 	gl.MultiTexCoord(0, 0, 0, 0, 1)
 	gl.MultiTexCoord(1, 0, 0, 0, 1)
 	gl.Color(1, 1, 1, 1)
@@ -2991,6 +3350,7 @@ end
 ---@param program integer
 local function drawScene(state, program)
 	local count, castShadows = collectUnits(state)
+	collectFeatures(state)
 	drawSpots()
 	gl.Blending(false)
 	gl.Culling(false)
@@ -2998,8 +3358,10 @@ local function drawScene(state, program)
 	local sx, sy, sz = gl.GetSun()
 	setMatrix(uniforms.viewInv, unpack(groundCamera.inverse))
 	gl.Uniform(uniforms.sun, sx, sy, sz)
-	local strength = math.min(0.42, gl.GetSun("shadowDensity", "unit") * 0.4)
-	if castShadows and sy > 0 and strength > 0 then
+	local unitDensity = gl.GetSun("shadowDensity", "unit") or 0
+	local strength = math.min(0.55, (shadowDensity or unitDensity) * 0.65)
+	local shadows = Spring.GetConfigInt("Shadows", 1)
+	if (castShadows or rocks.count + scenery.count > 0) and sy > 0 and strength > 0 and shadows > 0 then
 		setMatrix(uniforms.viewProj, unpack(groundCamera.vp))
 		drawShadows(count, strength)
 	end
@@ -3022,7 +3384,7 @@ local function drawScene(state, program)
 		setting("unitSunMult", 1.0),
 		setting("unitExposureMult", 1.0)
 	)
-	gl.Uniform(uniforms.selfShadow, gl.GetSun("shadowDensity", "unit"))
+	gl.Uniform(uniforms.selfShadow, unitDensity)
 	gl.Texture(5, "$reflection")
 	gl.Uniform(uniforms.gameFrame, frame)
 	lightImpacts(state)
@@ -3034,18 +3396,22 @@ local function drawScene(state, program)
 	gl.DepthTest(GL.LEQUAL)
 	gl.DepthMask(true)
 	gl.Uniform(uniforms.anchor, 0)
-	if type(state.CollectFeatures) == "function" then
-		drawFeatures(state)
-	end
+	gl.Uniform(uniforms.hasNormal, 0)
+	gl.Uniform(uniforms.hasTerrain, groundHeights and 1 or 0)
 	if groundHeights then
 		gl.Texture(4, groundHeights)
 	end
+	drawFeatures(scenery)
+	drawFeatures(rocks)
 	drawModels(count, false)
-	if effectShader and ((state.explosionCount or 0) + (state.beamCount or 0) + (state.projectileCount or 0) > 0) then
+	if effectShader then
 		gl.DepthMask(false)
 		gl.Blending(GL.ONE, GL.ONE_MINUS_SRC_ALPHA)
 		gl.UseShader(effectShader)
 		gl.BeginEnd(GL.QUADS, drawEffects, state)
+		if poseStore == state.store then
+			gl.BeginEnd(GL.QUADS, drawNano, math.floor(frame / poseStep) * poseStep)
+		end
 		gl.MultiTexCoord(1, 0, 0, 0)
 		gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
 		gl.Color(1, 1, 1, 1)
@@ -3128,11 +3494,11 @@ local function captureHeights(program)
 	if not heightsDirty then
 		return
 	end
-	local GL_R32F = 0x822E
+	local GL_RG32F = 0x8230
 	local target = groundHeights
 		or gl.CreateTexture(math.floor(Game.mapSizeX / 8) + 1, math.floor(Game.mapSizeZ / 8) + 1, {
 			fbo = true,
-			format = GL_R32F,
+			format = GL_RG32F,
 			min_filter = GL.LINEAR,
 			mag_filter = GL.LINEAR,
 			wrap_s = GL.CLAMP_TO_EDGE,
@@ -3147,6 +3513,12 @@ local function captureHeights(program)
 		gl.DepthTest(false)
 		gl.DepthMask(false)
 		gl.UseShader(program)
+		local sx, sy, sz = gl.GetSun()
+		local shadows = Spring.GetConfigInt("Shadows", 1)
+		-- Recoil bit 2 disables terrain shadows in fast mode.
+		local density = shadows > 0 and shadows % 4 < 2 and (shadowDensity or 0) or 0
+		gl.Uniform(uniforms.groundLight, sx or 0, sy or 0, sz or 0, math.min(0.65, density * 0.75))
+		gl.UniformInt(uniforms.heightPass, 1)
 		gl.RenderToTexture(target, gl.TexRect, -1, -1, 1, 1, 0, 0, 1, 1)
 		gl.UseShader(0)
 		heightsDirty = false
@@ -3161,33 +3533,47 @@ local function prepareGround(stationary)
 	if not groundShader then
 		return
 	end
-	if stationary and groundImage and groundDepth then
-		gl.DepthTest(GL.ALWAYS)
-		gl.DepthMask(true)
-		gl.Blending(false)
-		gl.UseShader(groundShader)
-		gl.Texture(0, groundImage)
-		gl.Texture(1, groundDepth)
-		gl.TexRect(-1, -1, 1, 1, 0, 0, 1, 1)
-		gl.Texture(1, false)
-		gl.Texture(0, false)
-		gl.UseShader(0)
-		gl.DepthTest(GL.LEQUAL)
-		return
-	end
-	local GL_DEPTH_COMPONENT24 = 0x81A6
-	groundDepth = groundDepth
-		or gl.CreateTexture(
-			width,
-			height,
-			{ format = GL_DEPTH_COMPONENT24, min_filter = GL.NEAREST, mag_filter = GL.NEAREST }
-		)
-	groundImage = groundImage or gl.CreateTexture(width, height, { min_filter = GL.NEAREST, mag_filter = GL.NEAREST })
-	if groundImage and groundDepth then
+	if not stationary or not groundImage or not groundDepth then
+		local GL_DEPTH_COMPONENT24 = 0x81A6
+		groundDepth = groundDepth
+			or gl.CreateTexture(
+				width,
+				height,
+				{ format = GL_DEPTH_COMPONENT24, min_filter = GL.NEAREST, mag_filter = GL.NEAREST }
+			)
+		groundImage = groundImage
+			or gl.CreateTexture(width, height, { min_filter = GL.NEAREST, mag_filter = GL.NEAREST })
+		if not groundImage or not groundDepth then
+			return
+		end
 		gl.CopyToTexture(groundImage, 0, 0, vpx, vpy, width, height)
 		gl.CopyToTexture(groundDepth, 0, 0, vpx, vpy, width, height)
 		captureHeights(groundShader)
+		gl.UseShader(groundShader)
+		gl.UniformInt(uniforms.heightPass, 0)
+		gl.UniformMatrix(uniforms.inverseVP, "viewprojectioninverse")
+		if not groundHeights then
+			gl.Uniform(uniforms.groundLight, 0, 0, 0, 0)
+		end
+	else
+		gl.UseShader(groundShader)
 	end
+	gl.DepthTest(GL.ALWAYS)
+	gl.DepthMask(true)
+	gl.Blending(false)
+	gl.Texture(0, groundImage)
+	gl.Texture(1, groundDepth)
+	if groundHeights then
+		gl.Texture(4, groundHeights)
+	else
+		gl.Texture(4, false)
+	end
+	gl.TexRect(-1, -1, 1, 1, 0, 0, 1, 1)
+	gl.Texture(4, false)
+	gl.Texture(1, false)
+	gl.Texture(0, false)
+	gl.UseShader(0)
+	gl.DepthTest(GL.LEQUAL)
 end
 
 -- Capture before live scars, ground flashes and contact shadows.
@@ -3712,8 +4098,7 @@ local function target(x, y)
 		return
 	end
 	if not view then
-		-- Replay buttons makes way for the order menu in the same way.
-		if x < tab.right and y >= tab.bottom and y < tab.top and Spring.GetSelectedUnitsCount() == 0 then
+		if x >= tab.left and x < tab.right and y >= tab.bottom and y < tab.top and tab.visible() then
 			return "open"
 		end
 		return
@@ -3768,57 +4153,117 @@ local function rewindIcon(x, y)
 	triangle(x + 5, y, -1)
 end
 
-local function box(x, y, w, h, active, hovered)
+local function box(x, w, active, hovered)
+	local low, high
 	if active then
-		gl.Color(0.08, 0.44, 0.43, 1)
+		low, high = { 0.04, 0.27, 0.23, 1 }, { 0.1, 0.54, 0.46, 1 }
 	elseif hovered then
-		gl.Color(0.22, 0.33, 0.4, 1)
+		low, high = { 0.18, 0.2, 0.2, 1 }, { 0.42, 0.46, 0.46, 1 }
 	else
-		gl.Color(0.12, 0.18, 0.23, 1)
+		low, high = { 0.055, 0.055, 0.055, 1 }, { 0.24, 0.24, 0.24, 1 }
 	end
-	gl.Rect(x, y, x + w, y + h)
-	gl.Color(0.94, 0.98, 1, 1)
+	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
+	if draw and draw.Button then
+		draw.Button(x, 16, x + w, 56, 1, 1, 1, 1, 1, 1, 1, 1, 1, low, high, 3)
+	else
+		rounded(x, 16, x + w, 56, 4, low, high)
+	end
+	gl.Color(1, 1, 1, 1)
 end
 
 local function drawPanel(hover)
-	gl.Color(0.025, 0.045, 0.065, 0.97)
-	gl.Rect(0, 0, panelWidth, panelHeight)
-	box(12, 16, 38, 40, rate < 0, hover == "back")
+	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
+	if draw and draw.Element then
+		draw.Element(left, bottom, left + scale * panelWidth, bottom + scale * panelHeight, 1, 1, 1, 1)
+	else
+		rounded(left, bottom, left + scale * panelWidth, bottom + scale * panelHeight, 6, { 0.07, 0.07, 0.07, 0.9 })
+	end
+	gl.PushMatrix()
+	gl.Translate(left, bottom, 0)
+	gl.Scale(scale, scale, 1)
+	box(12, 38, rate < 0, hover == "back")
 	gl.BeginEnd(GL.TRIANGLES, rewindIcon, 31, 36)
-	box(53, 16, 38, 40, rate == 0, hover == "pause")
+	box(53, 38, rate == 0, hover == "pause")
 	gl.Rect(66, 29, 70, 43)
 	gl.Rect(74, 29, 78, 43)
-	box(94, 16, 38, 40, rate > 0, hover == "play")
+	box(94, 38, rate > 0, hover == "play")
 	gl.BeginEnd(GL.TRIANGLES, triangle, 113, 36, 1)
-	box(494, 16, 84, 40, false, hover == "close")
-	gl.Text(exitLabel, 536, 31, 15, "co")
-	gl.Color(0.35, 0.92, 0.83, 1)
-	gl.Text(title, trackLeft, 43, 15, "o")
-	gl.Color(0.9, 0.95, 1, 1)
-	gl.Text(clockText(frame) .. "   /   " .. clockText(last) .. "   " .. sourceLabel, trackRight, 43, 13, "ro")
+	box(494, 84, hover == "close", false)
+	rounded(508, 32, 516, 40, 4, { 0.34, 1, 0.55, 1 })
 	local cursor = trackLeft + (trackRight - trackLeft) * (frame - first) / (last - first)
-	gl.Color(0.26, 0.35, 0.42, 1)
-	gl.Rect(trackLeft, 21, trackRight, 26)
-	gl.Color(0.26, 0.87, 0.76, 1)
-	gl.Rect(trackLeft, 21, cursor, 26)
-	gl.Color(1, 1, 1, 1)
-	local grip = (hover == "controls" or dragging) and 4 or 2
-	gl.Rect(cursor - grip, 15, cursor + grip, 32)
+	if draw and draw.Slider then
+		draw.Slider(trackLeft, 20, trackRight, 28)
+	else
+		rounded(trackLeft, 20, trackRight, 28, 2, { 0.25, 0.25, 0.25, 1 })
+	end
+	if cursor > trackLeft + 1 then
+		rounded(trackLeft, 21, cursor, 27, 1, { 0.1, 0.56, 0.48, 1 }, { 0.35, 0.92, 0.83, 1 })
+	end
+	local grip = (hover == "controls" or dragging) and 8 or 6
+	if draw and draw.Slider and draw.SliderKnob then
+		draw.SliderKnob(cursor, 24, grip)
+	else
+		rounded(cursor - grip, 24 - grip, cursor + grip, 24 + grip, 2, { 1, 1, 1, 1 })
+	end
+	local font = tab.font or (WG.fonts and WG.fonts.getFont and WG.fonts.getFont(2, 1.6))
+	tab.font = font
+	if not (font and font.GetTextWidth and font.SetOutlineColor) then
+		font = nil
+	end
+	if font then
+		font:Begin()
+		font:SetOutlineColor(0, 0, 0, 0.7)
+	end
+	hudText(font, liveLabel, 542, 30, 16, "co", 1, 1, 1, 52)
+	hudText(font, title, trackLeft, 42, 16, "o", 0.35, 0.92, 0.83, 155)
+	hudText(font, clockText(frame) .. "  /  " .. clockText(last), trackRight, 42, 15, "ro", 1, 1, 1, 170)
+	if font then
+		font:End()
+	end
+	gl.PopMatrix()
 end
 
--- Match the neighbouring Replay buttons, which draw with FlowUI.
 local function drawTab(hovered, pressed)
 	local shade = hovered and (pressed and 0.22 or 0.13) or 0
 	local opacity = Spring.GetConfigFloat("ui_opacity", 0.7)
-	local flow = WG.FlowUI
+	local flow = WG.FlowUI ---@type table?
 	if flow and flow.Draw and flow.Draw.Button then
 		local low, high = { shade, shade, shade, opacity }, { shade + 0.2, shade + 0.2, shade + 0.2, opacity }
-		flow.Draw.Button(0, tab.bottom, tab.right, tab.top, 0, 1, 1, 0, 1, 1, 1, 1, nil, low, high, flow.elementPadding * 0.5)
+		local corner = replay and 0 or 1
+		local pad = flow.elementPadding * 0.5
+		flow.Draw.Button(
+			tab.left,
+			tab.bottom,
+			tab.right,
+			tab.top,
+			corner,
+			1,
+			1,
+			corner,
+			1,
+			1,
+			1,
+			1,
+			nil,
+			low,
+			high,
+			pad
+		)
 	else
 		gl.Color(shade + 0.1, shade + 0.1, shade + 0.1, opacity)
-		gl.Rect(0, tab.bottom, tab.right, tab.top)
+		gl.Rect(tab.left, tab.bottom, tab.right, tab.top)
 	end
-	local x, y, size = tab.right / 2, (tab.bottom + tab.top) / 2, math.floor(0.0115 * width + 0.5)
+	local x, y = (tab.left + tab.right) / 2, (tab.bottom + tab.top) / 2
+	if not replay then
+		gl.Color(0.35, 0.92, 0.83, 1)
+		gl.PushMatrix()
+		gl.Translate(x, y, 0)
+		gl.Scale(scale * 0.8, scale * 0.8, 1)
+		gl.BeginEnd(GL.TRIANGLES, rewindIcon, 0, 0)
+		gl.PopMatrix()
+		return
+	end
+	local size = math.floor(0.0115 * width + 0.5)
 	local font = tab.font or (WG.fonts and WG.fonts.getFont and WG.fonts.getFont(2, 1.6))
 	tab.font = font
 	if font then
@@ -3839,23 +4284,21 @@ function widget:DrawScreen()
 		hud.presented = true
 		drawChat()
 		prepareHud(view)
+		-- Recoil can leave the last HUD capture bound to the playback controls.
+		gl.Texture(false)
 	end
 	if not visible() then
 		return
 	end
 	if not title then
-		title, exitLabel, sourceLabel = label("open"), label("exit"), label(replay and "replay" or "live")
+		title, liveLabel = label("open"), label("live")
 		tab.label = label("button")
 	end
 	local mx, my, pressed = Spring.GetMouseState()
 	local hover = target(mx, my)
 	if view then
-		gl.PushMatrix()
-		gl.Translate(left, bottom, 0)
-		gl.Scale(scale, scale, 1)
 		drawPanel(hover)
-		gl.PopMatrix()
-	elseif Spring.GetSelectedUnitsCount() == 0 then
+	elseif tab.visible() then
 		drawTab(hover == "open", pressed)
 	end
 	gl.Color(1, 1, 1, 1)
@@ -3879,6 +4322,10 @@ function widget:MousePress(x, y, button)
 	if item == "open" then
 		toggle()
 	elseif item == "close" then
+		-- LIVE also leaves a pre-existing PIP rewind. Esc still restores it.
+		if minimap then
+			minimap.previous = nil
+		end
 		close()
 	elseif item == "controls" then
 		dragging = true
