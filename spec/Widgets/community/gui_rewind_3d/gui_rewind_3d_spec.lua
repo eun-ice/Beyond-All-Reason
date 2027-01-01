@@ -109,6 +109,12 @@ local function setupViewer(recording, prepare)
 			GetGaiaTeamID = function()
 				return 99
 			end,
+			GetSelectedUnitsCount = function()
+				return state.selected or 0
+			end,
+			GetUnitVelocity = function()
+				return 0, 0, 0, state.speed or 0
+			end,
 			GetViewGeometry = function()
 				return 1200, 800, 0, 0
 			end,
@@ -151,7 +157,7 @@ local function setupViewer(recording, prepare)
 	SpecEnv.include(env, "Widgets/community/gui_rewind_3d/gui_rewind_3d.lua")
 	env.widget:Initialize()
 	state.toggle()
-	return env.widget, state, graphics
+	return env.widget, state, graphics, env
 end
 
 local function setupAnimation()
@@ -196,13 +202,21 @@ local function setupAnimation()
 			return 0, 1, 0
 		end
 		env.Spring.GetUnitHeading = function()
-			return state.time == 900 and 32000 or -32000
+			return state.heading or (state.time == 900 and 32000 or -32000)
 		end
+		store.GetRange = function()
+			return 1, state.last or 1200
+		end
+		state.view = recording
 		env.Spring.GetUnitPieceMatrix = function(_, p)
+			if state.blind then
+				return
+			end
 			state.reads = state.reads + 1
 			assert.is_false(state.dead == true)
 			if p == 1 then
-				return 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, state.time - 900, 2, 3, 1
+				local x = state.stride and state.stride[(state.time / 3) % 6 + 1] or state.time - 900
+				return 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 2, 3, 1
 			end
 			local angle = math.rad(state.time == 900 and 170 or -170)
 			local c, s = math.cos(angle), math.sin(angle)
@@ -386,14 +400,15 @@ describe("3D Rewind", function()
 		assert.equal(0, state.lists[1][13])
 	end)
 
-	it("falls back to the static model when the pose ring wraps or a piece cannot be cached", function()
+	it("stands in the learned stance when the pose ring wraps, or the static model when a piece cannot be cached", function()
 		local widget, state = setupAnimation()
 		widget:GameFrame(900)
 		state.time = 9900
 		widget:GameFrame(9900)
 		widget:DrawPreDecals()
-		assert.is_true(state.static > 0)
-		assert.same({}, state.lists)
+		assert.equal(0, state.static)
+		assert.equal(0, state.lists[1][13])
+		assert.near(32000 * 360 / 65536, state.angle, 1e-6)
 		widget, state = setupAnimation()
 		state.fail = 3
 		widget:GameFrame(900)
@@ -414,7 +429,84 @@ describe("3D Rewind", function()
 		state.fullView = true
 		state.toggle()
 		widget:DrawPreDecals()
-		assert.is_true(state.static > 0)
+		assert.equal(0, state.static)
+		assert.equal(0, state.angle)
+	end)
+
+	it("walks a unit without a recorded pose through the cycle learned from its type", function()
+		local widget, state, _, env = setupAnimation()
+		env.UnitDefs[1].speed, env.UnitDefs[1].isBuilding = 60, false
+		state.speed, state.stride = 2, { 0, 1, 2, 3, 2, 1 }
+		for f = 930, 1062, 3 do
+			state.time = f
+			widget:GameFrame(f)
+		end
+		state.toggle()
+		state.toggle()
+		state.view.uVX[12] = 2
+		state.view.Materialize = function(self, f)
+			self.outX[1] = 50 + state.view.uVX[12] * (f - 900)
+			return true
+		end
+		widget:DrawPreDecals()
+		assert.equal(0, state.static)
+		assert.equal(90, state.angle)
+		assert.equal(2, state.lists[1][13])
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.05)
+		widget:DrawPreDecals()
+		assert.near(1.5, state.lists[1][13], 1e-6)
+		state.toggle()
+		state.toggle()
+		state.view.uVX[12] = 0
+		widget:DrawPreDecals()
+		assert.equal(2, state.lists[1][13])
+		assert.equal(0, state.angle)
+	end)
+
+	it("turns the weapon of an unposed unit to its recorded target and back to straight ahead", function()
+		local widget, state, _, env = setupAnimation()
+		env.UnitDefs[1].speed, env.UnitDefs[1].isBuilding, env.UnitDefs[1].weapons = 60, false, { {} }
+		env.UnitDefs[1].maxWeaponRange = 200
+		state.heading = 0
+		widget:GameFrame(900)
+		state.blind = true
+		env.Spring.GetUnitWeaponTarget = function()
+			if state.time < 1095 then
+				return 2, false, { 150, 0, 80 }
+			end
+			return 0
+		end
+		for f = 1065, 1110, 15 do
+			state.time = f
+			widget:GameFrame(f)
+		end
+		state.last = 1380
+		state.toggle()
+		state.toggle()
+		widget:DrawPreDecals()
+		assert.equal(0, state.angle)
+		assert.near(1, state.lists[3][9], 1e-6)
+		assert.near(0, state.lists[3][11], 1e-6)
+		assert.equal(1, state.lists[1][1])
+		state.last = 1395
+		state.toggle()
+		state.toggle()
+		widget:DrawPreDecals()
+		assert.near(0, state.lists[3][9], 1e-6)
+		assert.near(1, state.lists[3][11], 1e-6)
+	end)
+
+	it("opens from the slot under the replay speed column unless units are selected", function()
+		local widget, state = setupAnimation()
+		state.toggle()
+		assert.is_false(widget:IsAbove(600, 40))
+		assert.is_true(widget:IsAbove(20, 100))
+		state.selected = 1
+		assert.is_false(widget:IsAbove(20, 100))
+		state.selected = 0
+		assert.is_true(widget:MousePress(20, 100, 1))
+		assert.is_true(widget:IsAbove(600, 40))
 	end)
 
 	it("uses historical teams and definition icons at strategic zoom, falling back when zoomed in", function()

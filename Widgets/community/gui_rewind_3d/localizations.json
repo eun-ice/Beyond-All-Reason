@@ -1,6 +1,7 @@
 {
   "en": {
     "open": "3D Rewind",
+    "button": "3D",
     "exit": "Exit",
     "replay": "REPLAY",
     "live": "LIVE",
@@ -17,6 +18,7 @@
   },
   "de": {
     "open": "3D-Rückblick",
+    "button": "3D",
     "exit": "Zurück",
     "replay": "REPLAY",
     "live": "LIVE",

@@ -5,7 +5,7 @@ Rewatch a fight from any angle while spectating a match or watching a replay. Th
 ## How to rewind
 
 1. Enable the Picture-in-Picture (PIP) minimap and its history. Switch to full spectator vision and wait a few seconds for history to build up.
-2. Click **3D Rewind** or press **Ctrl+Shift+F9**. The viewer opens paused about ten seconds back.
+2. Click **3D** at the left edge, under the replay speed buttons, or press **Ctrl+Shift+F9**. The viewer opens paused about ten seconds back.
 3. Drag the 3D timeline or use its buttons to play backwards, pause or play forwards. Move the camera as usual.
 4. Press **Esc** or click **Exit** to return. The minimap resumes where you left it.
 
@@ -25,7 +25,7 @@ Live battle and UI channels stay muted. Other sounds on BAR’s general channel 
 
 The historical player list is read-only. It needs the built-in AdvPlayersList widget and only covers the time recorded in full vision. Temporary row expansions can differ from live play.
 
-Unit animations and shield charge are recorded for up to five minutes. Some units may appear static, and some shots may be missing or approximate.
+Unit animations and shield charge are recorded for up to five minutes, for the units nearest to your camera at the time. Other units face the way they did, walk with a cycle learned from their type and turn their weapon towards their target, so their steps and aim are approximate. Some shots may be missing or approximate.
 
 ## Manual installation
 

@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.7.0",
+		version = "0.8.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -67,7 +67,8 @@ local title, exitLabel, sourceLabel
 local fps = Game.gameSpeed
 local panelWidth, panelHeight = 590, 72
 local trackLeft, trackRight = 146, 476
-local tabLeft, tabRight = 217, 373
+-- Screen pixels of the closed button, in the slot under the replay speed column.
+local tab = { right = 0, bottom = 0, top = 0 }
 
 -- Save the historical scene under live overlays before their DrawScreen calls.
 local panels = { vote = {}, stats = {} }
@@ -695,6 +696,23 @@ do
 	end
 end
 
+-- PIP stores no facing. Sample every tracked unit's heading and weapon target at a
+-- coarser step than the nearby poses. Immobile units keep the heading they were built with.
+local motion = {
+	step = 15,
+	slots = math.ceil(300 * fps / 15),
+	ticks = {},
+	anchors = {}, ---@type table<integer, number|false>
+	weapons = {}, ---@type table<integer, integer>
+	tracks = {},
+	headings = {},
+	aims = {},
+	from = { heading = {}, aim = {} },
+	to = { heading = {}, aim = {} },
+	scratch = {},
+	pieceNames = { "turret", "aimy1", "torso", "aimy", "head" },
+}
+
 local function close()
 	local overlay = WG.rewind3dOverlay ---@type table?
 	if overlay and overlay.close then
@@ -711,6 +729,7 @@ local function close()
 	end
 	shadowDensity = nil
 	view = nil
+	motion.tracks = {}
 	hud.source, hud.totals, hud.frame, hud.presented = nil, nil, nil, false
 	dragging = false
 	releaseTexture()
@@ -718,8 +737,14 @@ end
 
 local function resize()
 	width, height, vpx, vpy = Spring.GetViewGeometry()
-	scale = math.min(width / (panelWidth + 16), math.max(0.82, height / 900) * Spring.GetConfigFloat("ui_scale", 1))
+	local uiScale = Spring.GetConfigFloat("ui_scale", 1)
+	scale = math.min(width / (panelWidth + 16), math.max(0.82, height / 900) * uiScale)
 	left, bottom = (width - panelWidth * scale) / 2, 24 * scale
+	-- Replay buttons anchors pause at 14.5% of the screen height, in rows of 3.3%.
+	tab.right = math.floor(width * 0.037 * uiScale + 0.5)
+	tab.top = math.floor(height * 0.145 + 0.5)
+	tab.bottom = math.floor(height * (0.145 - 0.033 * uiScale) + 0.5)
+	tab.font = nil
 	releaseTexture()
 end
 
@@ -935,7 +960,40 @@ local uniforms = {}
 -- PIP stores only X/Z for weapon effects. Expand their segments towards the camera
 -- in view space, using the same game frame for seeks, pauses and reverse playback.
 local effectShader ---@type integer?
+local sharpenShader ---@type integer?
 local function createEffectShader()
+	sharpenShader = gl.CreateShader({
+		fragment = [[
+			#version 150 compatibility
+			uniform sampler2D image;
+			uniform float strength; // -1 / (8 - 3 * sharpness), as in BAR's Contrast Adaptive Sharpen
+			uniform ivec2 offset; // viewport origin in window pixels
+			out vec4 color;
+			vec3 pixel(ivec2 p) {
+				return texelFetch(image, clamp(p, ivec2(0), textureSize(image, 0) - 1), 0).rgb;
+			}
+			void main() {
+				ivec2 p = ivec2(gl_FragCoord.xy) - offset;
+				vec3 c = pixel(p);
+				vec3 n = pixel(p + ivec2(0, 1));
+				vec3 s = pixel(p + ivec2(0, -1));
+				vec3 e = pixel(p + ivec2(1, 0));
+				vec3 w = pixel(p + ivec2(-1, 0));
+				vec3 low = min(c, min(min(n, s), min(e, w)));
+				vec3 high = max(c, max(max(n, s), max(e, w)));
+				vec3 weight = sqrt(clamp(min(low, 1.0 - high) / max(high, vec3(0.001)), 0.0, 1.0)) * strength;
+				color = vec4(clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0), 1.0);
+			}
+		]],
+		uniformInt = { image = 0 },
+	})
+	if not sharpenShader or sharpenShader == 0 then
+		Spring.Echo(gl.GetShaderLog())
+		sharpenShader = nil
+	else
+		uniforms.strength = gl.GetUniformLocation(sharpenShader, "strength")
+		uniforms.offset = gl.GetUniformLocation(sharpenShader, "offset")
+	end
 	effectShader = gl.CreateShader({
 		vertex = [[
 			#version 150 compatibility
@@ -1251,7 +1309,9 @@ local function createShader()
 			uniform samplerCube environment;
 			uniform vec4 team; // w is zero for scenery
 			uniform vec3 sun, ambient, sunlight, specular;
-			uniform float shadowPass, hasNormal;
+			uniform vec4 tonemap; // BAR's curve coefficients A to D
+			uniform vec4 grade; // curve coefficient E, environment ambient, sun and exposure multipliers
+			uniform float shadowPass, hasNormal, selfShadow;
 			in vec2 uv;
 			in vec3 normal, tangent, toEye;
 			in float occlusion;
@@ -1282,12 +1342,6 @@ local function createShader()
 					mix(hash(cell + vec2(0, 1)), hash(cell + vec2(1, 1)), f.x), f.y);
 			}
 
-			vec3 shoulder(vec3 rgb) {
-				float peak = max(rgb.r, max(rgb.g, rgb.b));
-				float over = max(0.0, peak - 0.72);
-				return rgb * min(1.0, (0.72 + 0.28 * over / (over + 0.28)) / max(peak, 0.001));
-			}
-
 			// Keep the pattern attached to the paint when the unit moves or the viewer seeks.
 			void weather(inout vec3 base, inout vec3 surface, float painted, vec3 soil, float nearby) {
 				vec2 p = uv * 145.0 + condition.w * vec2(53.0, 31.0);
@@ -1296,7 +1350,7 @@ local function createShader()
 				float exposed = 1.0 - 0.85 * painted;
 				float dust = exp(-max(relative.y, 0.0) / 8.0) * dirt * exposed;
 				base *= 1.0 + exposed * ((condition.w - 0.5) * 0.17 + (grain - 0.5) * 0.13) * nearby;
-				base = mix(base, soil, dust * nearby * 0.65);
+				base = mix(base, soil, dust * nearby * 0.3);
 				// A partly built unit normally gains health as it is assembled.
 				float damage = max(0.0, condition.x - condition.y);
 				float burnt = smoothstep(0.86, 1.18, dirt + damage * 0.78) * min(1.0, damage * 4.0);
@@ -1306,32 +1360,46 @@ local function createShader()
 				surface.b = mix(surface.b, 0.96, burnt);
 			}
 
-			vec3 illuminate(vec3 base, vec3 surface, vec3 n, vec3 eye, vec3 soil, float ao) {
-				float metal = surface.g;
-				float rough = clamp(surface.b, 0.26, 1.0);
-				float nDotL = max(dot(n, sun), 0.0);
-				float nDotV = clamp(dot(n, eye), 0.001, 1.0);
+			vec3 reflection(vec3 dir, float lod) {
+				vec3 rgb = textureLod(environment, dir, lod).rgb;
+				return rgb * (1.0 + 0.4 * smoothstep(0.55, 1.0, dot(rgb, vec3(0.2126, 0.7152, 0.0722))));
+			}
+
+			// The lighting model, filmic curve and final gain of BAR's own unit material (cus_gl4).
+			vec3 illuminate(vec3 base, vec3 surface, vec3 n, vec3 eye, float ao) {
+				float metal = clamp(surface.g, 0.0, 1.0);
+				float rough = clamp(surface.b, 0.08, 1.0);
+				float rough2 = rough * rough;
+				float rough4 = rough2 * rough2;
 				vec3 h = normalize(eye + sun);
+				float facing = dot(n, sun);
+				float nDotL = clamp(facing, 0.0, 1.0);
+				float nDotV = clamp(dot(n, eye), 0.001, 1.0);
 				float nDotH = clamp(dot(n, h), 0.0, 1.0);
-				vec3 f0 = mix(vec3(0.04), base * base, metal);
-				vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(eye, h), 0.0, 1.0), 5.0);
-				// GGX distribution with Schlick visibility.
-				float a2 = rough * rough * rough * rough;
-				float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
-				float k = (rough + 1.0) * (rough + 1.0) / 8.0;
-				float visibility = 0.25 / (mix(nDotV, 1.0, k) * mix(nDotL, 1.0, k));
-				vec3 shine = fresnel * min(6.0, a2 * visibility / (d * d));
-				float up = n.y * 0.5 + 0.5;
-				vec3 bounce = mix(vec3(0.46) + soil * 0.75, vec3(0.93, 0.99, 1.12), up);
-				vec3 reflectedDir = reflect(-eye, n);
-				vec3 env = textureLod(environment, reflectedDir, rough * 5.0).rgb;
-				env = mix(env, soil, 0.55 * (1.0 - smoothstep(-0.45, 0.0, reflectedDir.y)));
-				float rim = pow(1.0 - nDotV, 3.0);
-				vec3 indirect = env * (f0 + (1.0 - f0) * rim) * (1.0 - rough * 0.72);
-				// Keep the shaded sides dark enough to separate armour plates at distance.
-				vec3 lit = base * (ambient * bounce * ao * 0.78 + sunlight * nDotL * (1.0 - metal * 0.45));
-				lit += 1.4 * shine * specular * nDotL + indirect * ao + base * surface.r * 1.4;
-				return lit + vec3(0.74, 0.88, 1.0) * rim * up * 0.14;
+				float fresnel = pow(1.0 - clamp(dot(eye, h), 0.0, 1.0), 5.0);
+				vec3 f0 = mix(vec3(0.04), base, metal);
+				vec3 f90 = vec3(clamp(max(f0.r, max(f0.g, f0.b)) * 50.0, 0.0, 1.0));
+				// Karis' analytic fit stands in for the BRDF lookup texture.
+				vec4 fit = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+				vec2 brdf = vec2(-1.04, 1.04) * (min(fit.x * fit.x, exp2(-9.28 * nDotV)) * fit.x + fit.y) + fit.zw;
+				vec3 compensation = clamp(1.0 + f0 * (1.0 / max(brdf.x, 0.001) - 1.0), vec3(1.0), vec3(2.0));
+
+				vec3 f = f0 + (f90 - f0) * fresnel;
+				float ggx = nDotL * (nDotV * (1.0 - rough2) + rough2) + nDotV * (nDotL * (1.0 - rough2) + rough2);
+				float d = (nDotH * rough4 - nDotH) * nDotH + 1.0;
+				vec3 shine = f * (ggx > 0.0 ? 0.5 / ggx : 0.0) * (rough4 / (d * d)) * compensation;
+				vec3 lamp = dot(specular, vec3(1.0)) > dot(sunlight, vec3(1.0)) ? specular : sunlight;
+				float lightSide = mix(1.0, smoothstep(0.0, 0.35, facing), selfShadow);
+				vec3 lit = lamp * grade.z * ((1.0 - f) * (1.0 - metal) * base + shine) * nDotL * lightSide;
+
+				f = f0 + (max(f90 - vec3(rough), f0) - f0) * fresnel;
+				float blurred = log2(float(textureSize(environment, 0).x));
+				vec3 dir = mix(reflect(-eye, n), n, rough4);
+				vec3 mirror = mix(reflection(dir, max(blurred - 4.0, 0.0) * rough), reflection(dir, blurred - 1.0), rough);
+				lit += (1.0 - f) * (1.0 - metal) * mix(ambient, reflection(n, blurred), grade.y) * base * ao;
+				lit += mirror * (f0 * brdf.x + f90 * brdf.y) * ao * compensation;
+				lit = (lit + surface.r * base) * grade.w;
+				return 1.5 * lit * (tonemap.x * lit + tonemap.y) / (lit * (tonemap.z * lit + tonemap.w) + grade.x);
 			}
 
 			vec3 nanoframe(vec3 lit) {
@@ -1385,12 +1453,9 @@ local function createShader()
 					weather(base, surface, painted, soil, nearby);
 				}
 				// Scenery has no vertex AO encoded in its UVs.
-				float ao = mix(1.0, 0.43 + 0.57 * occlusion, team.a);
-				vec3 rgb = illuminate(base, surface, n, eye, soil, ao);
+				float ao = mix(1.0, occlusion, team.a);
+				vec3 rgb = illuminate(base, surface, n, eye, ao);
 				if (team.a > 0.0) {
-					rgb = max(vec3(0.0), (rgb - 0.18) * 1.2 + 0.18);
-					rgb *= 1.0 - 0.29 * exp(-max(relative.y, 0.0) / 4.0);
-					rgb += team.rgb * painted * 0.10;
 					if (condition.x < 1.0) rgb = nanoframe(rgb);
 					rgb += vec3(1.0, 0.49, 0.21) * condition.z * 0.52;
 				}
@@ -1401,7 +1466,7 @@ local function createShader()
 					float facing = max(dot(n, ray) * inversesqrt(dist2), 0.0);
 					rgb += vec3(1.0, 0.46, 0.13) * (0.3 + base) * facing * falloff * falloff;
 				}
-				color = vec4(shoulder(rgb), 1.0);
+				color = vec4(min(rgb, vec3(1.0)), 1.0);
 			}
 		]],
 		uniformInt = {
@@ -1437,6 +1502,9 @@ local function createShader()
 		"sunlight",
 		"specular",
 		"team",
+		"tonemap",
+		"grade",
+		"selfShadow",
 		"hasNormal",
 		"shadowPass",
 		"anchor",
@@ -1469,7 +1537,7 @@ end
 -- model-space poses, independent of whether the rewind panel is open.
 local poseStep = 3
 local poseSlots = math.ceil(300 * fps / poseStep)
-local maxUnits, maxPieces, maxLists = 112, 1152, 3072
+local maxUnits, maxPieces, maxLists = 112, 1152, 6144
 local poseStore ---@type PipHistoryStore?
 local lastSample = -1
 ---@class (private) RewindCandidate
@@ -1488,11 +1556,36 @@ local unpackPose = VFS.UnpackS16 ---@type fun(data: string, start: integer, coun
 local function clearPoses()
 	samples, candidates, births, generators = {}, {}, {}, {}
 	poseStore, lastSample = nil, -1
+	motion.ticks, motion.anchors = {}, {}
 end
 
 local function deletePieces(lists)
 	for i = 1, #lists do
-		gl.DeleteList(lists[i])
+		if lists[i] then
+			gl.DeleteList(lists[i])
+		end
+	end
+end
+
+-- The piece a unit script turns towards its target. Compiled scripts ship with their source.
+local function aimPieceName(defID, names)
+	local known = {}
+	for i = 1, #names do
+		known[names[i]:lower()] = true
+	end
+	local script = UnitDefs[defID].scriptName
+	local source = script and VFS.LoadFile and VFS.LoadFile("scripts/" .. script:gsub("%.%w+$", "") .. ".bos")
+	if type(source) == "string" then
+		for name in source:lower():gmatch("turn%s+([%w_]+)%s+to%s+y%-axis%s+heading") do
+			if known[name] then
+				return name
+			end
+		end
+	end
+	for _, name in ipairs(motion.pieceNames) do
+		if known[name] then
+			return name
+		end
 	end
 end
 
@@ -1503,31 +1596,59 @@ local function cacheModel(id, defID)
 	if not names then
 		return
 	end
-	local pieces, lists = {}, {}
+	local aimName = aimPieceName(defID, names)
+	local pieces, lists, parents, slots = {}, {}, {}, {}
+	local drawn = 0
 	for i = 1, #names do
-		local info = Spring.GetUnitPieceInfo(id, i) ---@type {isEmpty: boolean?, empty: boolean?}?
+		local info = Spring.GetUnitPieceInfo(id, i) ---@type {isEmpty: boolean?, empty: boolean?, parent: string?}?
 		if not info then
 			return
 		end
-		if not (info.isEmpty or info.empty) then
+		local name = names[i]:lower()
+		parents[name] = info.parent and info.parent:lower()
+		local empty = info.isEmpty or info.empty
+		-- An empty aiming pivot is still recorded: the pieces it carries turn around it.
+		if not empty or name == aimName then
 			pieces[#pieces + 1] = i
+			slots[name] = #pieces
+			lists[#pieces] = false
+			if not empty then
+				lists[#pieces] = 0
+				drawn = drawn + 1
+			end
 		end
 	end
-	if #pieces == 0 or #pieces + listCount > maxLists then
+	if drawn == 0 or drawn + listCount > maxLists then
 		models[defID] = false
 		return
 	end
 	for i = 1, #pieces do
-		local list = gl.CreateList(gl.UnitPiece, id, pieces[i])
-		if not list or list == 0 then
-			deletePieces(lists)
-			models[defID] = false
-			return
+		if lists[i] then
+			local list = gl.CreateList(gl.UnitPiece, id, pieces[i])
+			if not list or list == 0 then
+				lists[i] = false
+				deletePieces(lists)
+				models[defID] = false
+				return
+			end
+			lists[i] = list
 		end
-		lists[i] = list
 	end
-	listCount = listCount + #lists
+	listCount = listCount + drawn
 	local model = { pieces = pieces, lists = lists, buffer = {} }
+	local root = aimName and slots[aimName]
+	if root then
+		model.aim = { root = root, members = {} }
+		for name, slot in pairs(slots) do
+			local ancestor = name
+			while ancestor and ancestor ~= aimName do
+				ancestor = parents[ancestor]
+			end
+			if ancestor then
+				table.insert(model.aim.members, slot)
+			end
+		end
+	end
 	models[defID] = model
 	return model
 end
@@ -1621,6 +1742,153 @@ end
 function widget:UnitCreated(id)
 	if poseStore and fullView() then
 		births[id] = (births[id] or 0) % 32767 + 1
+		motion.anchors[id] = nil
+	end
+end
+
+function motion.pack(list, count)
+	for i = #list, count + 1, -1 do
+		list[i] = nil
+	end
+	return count > 0 and packPose(list) or nil
+end
+
+function motion.record(store, f)
+	local getHeading, getTarget, getPosition = Spring.GetUnitHeading, Spring.GetUnitWeaponTarget, Spring.GetUnitPosition
+	local headings, aims, anchors, weapons = motion.headings, motion.aims, motion.anchors, motion.weapons
+	local xs, zs = store.tPrevX or store.tX, store.tPrevZ or store.tZ
+	local headingCount, aimCount = 0, 0
+	for i = 1, store.liveCount do
+		local id = store.liveList[i]
+		local defID = store.tDef[id]
+		local def = UnitDefs[defID] ---@type RewindUnitDef?
+		-- IDs and headings share one signed 16-bit stream.
+		if def and id < 32768 then
+			if (def.speed or 0) > 0 or def.canFly then
+				local heading = headingCount < 8192 and getHeading(id)
+				if heading then
+					headings[headingCount + 1], headings[headingCount + 2] = id, heading
+					headingCount = headingCount + 2
+				end
+			elseif anchors[id] == nil then
+				anchors[id] = getHeading(id) or false
+			end
+			local weaponCount = weapons[defID]
+			if not weaponCount then
+				weaponCount = def.canAttack and def.weapons and math.min(#def.weapons, 3) or 0
+				weapons[defID] = weaponCount
+			end
+			local x, z = xs[id], zs[id]
+			if getTarget and x and z and aimCount < 4096 then
+				for weapon = 1, weaponCount do
+					local kind, _, target = getTarget(id, weapon)
+					local tx, tz
+					if kind == 1 then
+						tx, _, tz = getPosition(target)
+					elseif kind == 2 and type(target) == "table" then
+						tx, tz = target[1], target[3]
+					end
+					local reach = (def.maxWeaponRange or 0) * 1.1
+					if tx and tz and (tx ~= x or tz ~= z) and (tx - x) ^ 2 + (tz - z) ^ 2 <= reach * reach then
+						local yaw = math.floor(math.atan2(tx - x, tz - z) * 32768 / math.pi + 0.5)
+						aims[aimCount + 1], aims[aimCount + 2] = id, math.max(-32768, math.min(32767, yaw))
+						aimCount = aimCount + 2
+						break
+					end
+				end
+			end
+		end
+	end
+	motion.ticks[(f / motion.step) % motion.slots] = {
+		frame = f,
+		headings = motion.pack(headings, headingCount),
+		aims = motion.pack(aims, aimCount),
+	}
+end
+
+-- Find where a steady walk first returns to its opening pose and keep one cycle of it.
+function motion.loop(model)
+	local takes = model.clip
+	model.owner, model.clip = nil, nil
+	local poses, turning = {}, {}
+	for i = 1, #takes do
+		poses[i] = unpackPose(takes[i], 1, -1)
+	end
+	for _, slot in ipairs(model.aim and model.aim.members or turning) do
+		turning[slot] = true
+	end
+	local first, costs = poses[1], {}
+	local best, worst = math.huge, 0 ---@type number, number
+	for j = 5, #poses do
+		local pose, cost = poses[j], 0
+		for i = 1, #model.lists do
+			if not turning[i] then
+				local n = 5 + (i - 1) * 8
+				local dx, dy, dz = pose[n + 1] - first[n + 1], pose[n + 2] - first[n + 2], pose[n + 3] - first[n + 3]
+				local dot = pose[n + 5] * first[n + 5]
+					+ pose[n + 6] * first[n + 6]
+					+ pose[n + 7] * first[n + 7]
+					+ pose[n + 8] * first[n + 8]
+				-- Four elmos of travel weigh as much as a half turn.
+				cost = cost + (dx * dx + dy * dy + dz * dz) / 65536 + 1 - (dot / 1073676289) ^ 2
+			end
+		end
+		costs[j] = cost
+		best, worst = math.min(best, cost), math.max(worst, cost)
+	end
+	if worst < 0.002 then
+		model.walk = false
+		return
+	end
+	model.takes = (model.takes or 0) + 1
+	if best > 0.35 * worst and model.takes < 3 then
+		return
+	end
+	for j = 5, #poses do
+		if costs[j] <= best * 1.5 + 0.0005 then
+			for i = #poses, j, -1 do
+				poses[i] = nil
+			end
+			break
+		end
+	end
+	model.walk = poses
+end
+
+-- Learn a standing pose and a walk cycle per unit type from the units recorded nearby,
+-- for playing back on units of that type that were out of the pose budget.
+function motion.learn(model, id, defID, packed, f)
+	local _, _, _, speed = Spring.GetUnitVelocity(id)
+	if not speed then
+		return
+	end
+	if not model.rest or (model.provisional and speed < 0.02) then
+		model.rest, model.restPose = packed, nil
+		model.provisional = speed >= 0.02
+	end
+	if model.walk ~= nil then
+		return
+	end
+	local cruise = (UnitDefs[defID].speed or 0) / fps * 0.6
+	if cruise <= 0 then
+		model.walk = false
+	elseif speed < cruise then
+		if model.owner == id then
+			model.owner = nil
+		end
+	else
+		local running = model.owner and f <= model.clipFrame + poseStep
+		if model.owner ~= id or not running then
+			if running then
+				return
+			end
+			model.owner, model.clip = id, {}
+		end
+		model.clipFrame = f
+		table.insert(model.clip, packed)
+		if #model.clip >= 45 then
+			motion.loop(model)
+		end
 	end
 end
 
@@ -1642,6 +1910,9 @@ function widget:GameFrame(f)
 		selectUnits(store)
 	end
 	poseStore, lastSample = store, f
+	if f % motion.step == 0 and packPose and unpackPose then
+		motion.record(store, f)
+	end
 	local tick = { frame = f, generators = generators, charge = {} }
 	samples[(f / poseStep) % poseSlots] = tick
 	-- PIP has no shield history. Sample stationary generators too, independent
@@ -1672,8 +1943,27 @@ function widget:GameFrame(f)
 				compiled = compiled + 1
 			end
 			if model and #model.pieces <= remaining then
-				tick[id] = recordPose(id, defID, model)
+				local packed = recordPose(id, defID, model)
+				tick[id] = packed
 				remaining = remaining - #model.pieces
+				if packed and (model.walk == nil or model.provisional or not model.rest) then
+					motion.learn(model, id, defID, packed, f)
+				end
+			end
+		end
+	end
+	-- Types beyond the budget still get a model and a pose to stand in.
+	for i = maxUnits + 1, #candidates do
+		if compiled >= 2 then
+			break
+		end
+		local entry = candidates[i]
+		---@cast entry -nil
+		if models[entry.defID] == nil and Spring.GetUnitDefID(entry.id) == entry.defID then
+			compiled = compiled + 1
+			local model = cacheModel(entry.id, entry.defID)
+			if model then
+				model.rest, model.provisional = recordPose(entry.id, entry.defID, model), true
 			end
 		end
 	end
@@ -1755,6 +2045,140 @@ local function applyPose(unit, id)
 		---@cast m Matrix4x4
 		unit.matrices[i] = m
 		pieceMatrix(m, a, b, 5 + (i - 1) * 8, t)
+	end
+end
+
+function motion.mix(out, a, b, n, t)
+	local u = 1 - t
+	local v = a[n + 5] * b[n + 5] + a[n + 6] * b[n + 6] + a[n + 7] * b[n + 7] + a[n + 8] * b[n + 8] < 0 and -t or t
+	for k = 1, 4 do
+		out[n + k] = u * a[n + k] + t * b[n + k]
+	end
+	for k = 5, 8 do
+		out[n + k] = u * a[n + k] + v * b[n + k]
+	end
+end
+
+-- Unpack the samples of one tick into ID lookups, reusing the two tables while playback advances.
+function motion.at(slot, f)
+	local tick = motion.ticks[(f / motion.step) % motion.slots]
+	if tick and tick.frame ~= f then
+		tick = nil
+	end
+	if slot.tick ~= tick then
+		slot.tick = tick
+		for _, kind in ipairs({ "heading", "aim" }) do
+			local lookup = slot[kind]
+			for id in pairs(lookup) do
+				lookup[id] = nil
+			end
+			local packed = tick and tick[kind .. "s"]
+			local list = packed and unpackPose(packed, 1, -1)
+			for i = 1, list and #list or 0, 2 do
+				lookup[list[i]] = list[i + 1]
+			end
+		end
+	end
+	return tick and slot
+end
+
+-- Facing and weapon aim in degrees at the viewed frame. Nil where nothing was sampled.
+function motion.facing(id, from, to, t)
+	local a = from and from.heading[id]
+	local b = to and to.heading[id] or a
+	local heading = a and a + t * ((b - a + 32768) % 65536 - 32768) or motion.anchors[id] or nil
+	local aimA, aimB = from and from.aim[id], to and to.aim[id]
+	if not heading or not (aimA or aimB) then
+		return heading and heading * 360 / 65536
+	end
+	-- A weapon without a target at one end turns to or from straight ahead.
+	aimA, aimB = aimA or a or heading, aimB or b or heading
+	return heading * 360 / 65536, (aimA + t * ((aimB - aimA + 32768) % 65536 - 32768)) * 360 / 65536
+end
+
+-- Older history has positions only. Derive speed and facing from how the unit is drawn to move,
+-- which stays correct when playing backwards, and keep the last facing while it stands.
+function motion.follow(state, id, x, z)
+	local track = motion.tracks[id]
+	if not track then
+		track = { speed = 0 }
+		motion.tracks[id] = track
+	end
+	local span = track.frame and frame - track.frame
+	if span ~= 0 then
+		local vx, vz = state.uVX[id] or 0, state.uVZ[id] or 0
+		local near = span and math.abs(span) <= 8
+		if near then
+			vx, vz = (x - track.x) / span, (z - track.z) / span
+		end
+		track.speed = math.sqrt(vx * vx + vz * vz)
+		if track.speed > 0.05 then
+			local heading = math.deg(math.atan2(vx, vz))
+			if near and track.heading then
+				local limit = 9 * math.abs(span)
+				local turn = (heading - track.heading + 180) % 360 - 180
+				heading = track.heading + math.max(-limit, math.min(limit, turn))
+			end
+			track.heading = heading
+		end
+		track.x, track.z, track.frame = x, z, frame
+	end
+	return track
+end
+
+-- Stand in for a missing pose: the learned stance, blended into the walk cycle by speed,
+-- with the aiming pieces turned to the sampled target or back to straight ahead.
+---@param unit RewindModel
+local function applyClip(unit, id)
+	local model = models[unit.defID]
+	local walk = model and model.walk or nil
+	if not model or not (model.rest or walk) then
+		return
+	end
+	local rest = model.restPose
+	if not rest then
+		rest = model.rest and unpackPose(model.rest, 1, -1) or walk[1]
+		model.restPose = rest
+	end
+	local gait = walk and unit.gait or 0
+	local a, b, t
+	if gait > 0 then
+		local phase = (frame / poseStep + id * 7) % #walk
+		local index = math.floor(phase)
+		a, b, t = walk[index + 1], walk[(index + 1) % #walk + 1], phase - index
+	end
+	unit.lists = model.lists
+	unit.matrices = unit.matrices or {}
+	local matrices = unit.matrices
+	for i = 1, #model.lists do
+		local m = matrices[i] or {}
+		---@cast m Matrix4x4
+		matrices[i] = m
+		local n = 5 + (i - 1) * 8
+		if not a then
+			pieceMatrix(m, rest, rest, n, 0)
+		elseif gait >= 1 then
+			pieceMatrix(m, a, b, n, t)
+		else
+			motion.mix(motion.scratch, a, b, n, t)
+			pieceMatrix(m, rest, motion.scratch, n, gait)
+		end
+	end
+	local aim = model.aim
+	if aim then
+		local root = matrices[aim.root]
+		local turn = math.rad((unit.aim - math.deg(math.atan2(root[9], root[11])) + 180) % 360 - 180)
+		if math.abs(turn) > 0.01 then
+			local c, s, px, pz = math.cos(turn), math.sin(turn), root[13], root[15]
+			for _, slot in ipairs(aim.members) do
+				local m = matrices[slot]
+				for k = 1, 9, 4 do
+					m[k], m[k + 2] = m[k] * c + m[k + 2] * s, m[k + 2] * c - m[k] * s
+				end
+				local dx, dz = m[13] - px, m[15] - pz
+				m[13], m[15] = px + dx * c + dz * s, pz + dz * c - dx * s
+			end
+		end
 	end
 end
 
@@ -1879,6 +2303,9 @@ function widget:Shutdown()
 	if effectShader then
 		gl.DeleteShader(effectShader)
 	end
+	if sharpenShader then
+		gl.DeleteShader(sharpenShader)
+	end
 	close()
 end
 
@@ -1981,8 +2408,10 @@ end
 ---@field z number
 ---@field defID integer
 ---@field team integer
----@field lists integer[]?
+---@field lists (integer|false)[]?
 ---@field matrices Matrix4x4[]
+---@field aim number Weapon yaw relative to the hull, in degrees
+---@field gait number Share of the walk cycle over the standing pose
 ---@field from string?
 ---@field to string?
 ---@field a number[]
@@ -2320,6 +2749,14 @@ local function collectUnits(state)
 	local cx, cy, cz = Spring.GetCameraPosition()
 	prepareIcons()
 	local tick = poseStore == state.store and sampleAt(math.floor(frame / poseStep) * poseStep)
+	local base = math.floor(frame / motion.step) * motion.step
+	local from, to
+	if poseStore == state.store then
+		if motion.to.tick and motion.to.tick.frame == base then
+			motion.from, motion.to = motion.to, motion.from
+		end
+		from, to = motion.at(motion.from, base), motion.at(motion.to, base + motion.step)
+	end
 	shieldCount = 0
 	local count, castShadows = 0, false ---@type integer, boolean
 	for i = 1, state.outCount do
@@ -2352,7 +2789,6 @@ local function collectUnits(state)
 				unit.x, unit.y, unit.z = x, y, z
 				unit.defID, unit.team = defID, state.outTeam[i]
 				unit.anchor = not (def.canFly or def.floatOnWater)
-				unit.angle = math.deg(math.atan2(state.uVX[id], state.uVZ[id]))
 				unit.normalMap = def.customParams.normaltex or false
 				unit.height = modelHeight(defID, def.radius)
 				unit.seed = (id * 0.61803398875) % 1
@@ -2365,10 +2801,19 @@ local function collectUnits(state)
 					count = count - 1
 				else
 					applyPose(unit, id)
+					local posed = unit.lists ~= nil
+					if not posed then
+						local track = motion.follow(state, id, x, z)
+						local heading, aim = motion.facing(id, from, to, (frame - base) / motion.step)
+						unit.angle = heading or track.heading or 0
+						unit.aim = aim and aim - unit.angle or 0
+						unit.gait = math.min(1, math.max(0, (track.speed - 0.05) * 4))
+						applyClip(unit, id)
+					end
 					unit.tilt = nil
 					if not (def.canFly or def.floatOnWater or def.isBuilding) then
 						local nx, ny, nz
-						if unit.lists then
+						if posed then
 							nx, nz = unit.nx, unit.nz
 							ny = math.sqrt(math.max(0, 1 - nx * nx - nz * nz))
 						else
@@ -2420,12 +2865,14 @@ local function drawModels(count, shadows)
 			gl.UnitShapeTextures(unit.defID, true)
 			if unit.lists then
 				for p = 1, #unit.lists do
-					gl.PushMatrix()
-					local matrix = unit.matrices[p]
-					---@cast matrix -nil
-					gl.MultMatrix(matrix)
-					gl.CallList(unit.lists[p])
-					gl.PopMatrix()
+					if unit.lists[p] then
+						gl.PushMatrix()
+						local matrix = unit.matrices[p]
+						---@cast matrix -nil
+						gl.MultMatrix(matrix)
+						gl.CallList(unit.lists[p])
+						gl.PopMatrix()
+					end
 				end
 			else
 				drawShape(unit.defID, unit.team, true)
@@ -2559,6 +3006,23 @@ local function drawScene(state, program)
 	gl.Uniform(uniforms.ambient, gl.GetSun("ambient", "unit"))
 	gl.Uniform(uniforms.sunlight, gl.GetSun("diffuse", "unit"))
 	gl.Uniform(uniforms.specular, gl.GetSun("specular", "unit"))
+	-- The same settings BAR hands to its unit shader.
+	local setting = Spring.GetConfigFloat
+	gl.Uniform(
+		uniforms.tonemap,
+		setting("tonemapA", 4.75),
+		setting("tonemapB", 0.75),
+		setting("tonemapC", 3.5),
+		setting("tonemapD", 0.85)
+	)
+	gl.Uniform(
+		uniforms.grade,
+		setting("tonemapE", 1.0),
+		setting("envAmbient", 0.125),
+		setting("unitSunMult", 1.0),
+		setting("unitExposureMult", 1.0)
+	)
+	gl.Uniform(uniforms.selfShadow, gl.GetSun("shadowDensity", "unit"))
 	gl.Texture(5, "$reflection")
 	gl.Uniform(uniforms.gameFrame, frame)
 	lightImpacts(state)
@@ -2776,7 +3240,17 @@ local function presentScene()
 	gl.Color(1, 1, 1, 1)
 	gl.Blending(false)
 	gl.Texture(scene)
+	-- The live frame was sharpened before this callin. Treat the recorded one alike.
+	local sharpness = sharpenShader and WG.cas and WG.cas.getSharpness and WG.cas.getSharpness()
+	if sharpness and sharpness > 0 then
+		gl.UseShader(sharpenShader)
+		gl.Uniform(uniforms.strength, -1 / (8 - 3 * math.min(sharpness, 2)))
+		gl.UniformInt(uniforms.offset, vpx, vpy)
+	end
 	gl.TexRect(0, 0, width, height, false, true)
+	if sharpness and sharpness > 0 then
+		gl.UseShader(0)
+	end
 	gl.Texture(false)
 	gl.Blending(true)
 	drawIcons()
@@ -3237,12 +3711,15 @@ local function target(x, y)
 	if not visible() then
 		return
 	end
-	x, y = (x - left) / scale, (y - bottom) / scale
 	if not view then
-		if x >= tabLeft and x <= tabRight and y >= 0 and y <= 36 then
+		-- Replay buttons makes way for the order menu in the same way.
+		if x < tab.right and y >= tab.bottom and y < tab.top and Spring.GetSelectedUnitsCount() == 0 then
 			return "open"
 		end
-	elseif x >= 0 and x <= panelWidth and y >= 0 and y <= panelHeight then
+		return
+	end
+	x, y = (x - left) / scale, (y - bottom) / scale
+	if x >= 0 and x <= panelWidth and y >= 0 and y <= panelHeight then
 		if x >= trackLeft - 10 and x <= trackRight + 10 then
 			return "controls"
 		end
@@ -3272,7 +3749,7 @@ function widget:GetTooltip(x, y)
 	local item = target(x, y)
 	if item == "open" then
 		local _, reason = available()
-		return label(reason or "help")
+		return label("open") .. "\n" .. label(reason or "help")
 	end
 	if item and item ~= "panel" then
 		return label(item)
@@ -3329,6 +3806,33 @@ local function drawPanel(hover)
 	gl.Rect(cursor - grip, 15, cursor + grip, 32)
 end
 
+-- Match the neighbouring Replay buttons, which draw with FlowUI.
+local function drawTab(hovered, pressed)
+	local shade = hovered and (pressed and 0.22 or 0.13) or 0
+	local opacity = Spring.GetConfigFloat("ui_opacity", 0.7)
+	local flow = WG.FlowUI
+	if flow and flow.Draw and flow.Draw.Button then
+		local low, high = { shade, shade, shade, opacity }, { shade + 0.2, shade + 0.2, shade + 0.2, opacity }
+		flow.Draw.Button(0, tab.bottom, tab.right, tab.top, 0, 1, 1, 0, 1, 1, 1, 1, nil, low, high, flow.elementPadding * 0.5)
+	else
+		gl.Color(shade + 0.1, shade + 0.1, shade + 0.1, opacity)
+		gl.Rect(0, tab.bottom, tab.right, tab.top)
+	end
+	local x, y, size = tab.right / 2, (tab.bottom + tab.top) / 2, math.floor(0.0115 * width + 0.5)
+	local font = tab.font or (WG.fonts and WG.fonts.getFont and WG.fonts.getFont(2, 1.6))
+	tab.font = font
+	if font then
+		font:Begin()
+		font:SetTextColor(0.35, 0.92, 0.83, 1)
+		font:SetOutlineColor(0, 0, 0, 0.7)
+		font:Print(tab.label, x, y, size, "cvo")
+		font:End()
+	else
+		gl.Color(0.35, 0.92, 0.83, 1)
+		gl.Text(tab.label, x, y - size * 0.35, size, "co")
+	end
+end
+
 function widget:DrawScreen()
 	presentScene()
 	if view and captured and visible() and fullView() and view.store == WG.pipHistoryStore then
@@ -3341,21 +3845,19 @@ function widget:DrawScreen()
 	end
 	if not title then
 		title, exitLabel, sourceLabel = label("open"), label("exit"), label(replay and "replay" or "live")
+		tab.label = label("button")
 	end
-	local hover = target(Spring.GetMouseState())
-	gl.PushMatrix()
-	gl.Translate(left, bottom, 0)
-	gl.Scale(scale, scale, 1)
+	local mx, my, pressed = Spring.GetMouseState()
+	local hover = target(mx, my)
 	if view then
+		gl.PushMatrix()
+		gl.Translate(left, bottom, 0)
+		gl.Scale(scale, scale, 1)
 		drawPanel(hover)
-	else
-		box(tabLeft, 0, tabRight - tabLeft, 36, false, hover == "open")
-		gl.Color(0.35, 0.92, 0.83, 1)
-		gl.BeginEnd(GL.TRIANGLES, rewindIcon, tabLeft + 22, 18)
-		gl.Color(1, 1, 1, 1)
-		gl.Text(title, tabLeft + 94, 13, 15, "co")
+		gl.PopMatrix()
+	elseif Spring.GetSelectedUnitsCount() == 0 then
+		drawTab(hover == "open", pressed)
 	end
-	gl.PopMatrix()
 	gl.Color(1, 1, 1, 1)
 end
 
