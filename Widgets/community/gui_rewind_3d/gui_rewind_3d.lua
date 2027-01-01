@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.9.0",
+		version = "0.10.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -1652,10 +1652,76 @@ local getPieceMatrix = Spring.GetUnitPieceMatrix
 local packPose = VFS.PackS16
 local unpackPose = VFS.UnpackS16 ---@type fun(data: string, start: integer, count: integer): number[]
 
+-- Track the expensive part of the history without walking the ring or forcing a GC.
+-- Charge for hash entries and string headers even when Lua interns repeated poses.
+local detail = { bytes = 0, coarse = 0.0, sparse = 0.0, level = 0, decoded = {}, streams = {} }
+
+function detail.remove(slot)
+	local old = samples[slot]
+	if old then
+		detail.bytes = detail.bytes - old.cost
+		samples[slot] = nil
+	end
+end
+
+function detail.step(f)
+	if f < detail.sparse then
+		return fps
+	elseif f < detail.coarse then
+		return motion.step
+	end
+	return poseStep
+end
+
+-- Bound catch-up work when another widget suddenly needs memory. Both edges
+-- advance on whole seconds, so interpolation always has a shared endpoint.
+function detail.thin(edge, limit, step)
+	local stop = math.min(edge + 3 * fps, limit - limit % fps)
+	for f = edge, stop - poseStep, poseStep do
+		if f % step ~= 0 then
+			local slot = (f / poseStep) % poseSlots
+			if samples[slot] and samples[slot].frame == f then
+				detail.remove(slot)
+			end
+		end
+	end
+	return math.max(edge, stop)
+end
+
+function detail.manage(f)
+	local oldest = f - poseStep * poseSlots
+	oldest = oldest - oldest % fps
+	detail.coarse = math.max(detail.coarse, oldest)
+	detail.sparse = math.max(detail.sparse, oldest)
+	if f % fps == 0 then
+		-- Recoil reports KiB across all Lua states in the third return value.
+		local shared = 0 ---@type number
+		if Spring.GetLuaMemUsage then
+			local _, _, allocated = Spring.GetLuaMemUsage()
+			shared = (allocated or 0) / 1024
+		end
+		local mib = detail.bytes / 1048576
+		if shared >= 1280 or mib >= 144 then
+			detail.level = 2
+		elseif shared >= 1080 or mib >= 96 then
+			detail.level = 1
+		elseif shared < 1000 and mib < 80 then
+			detail.level = 0
+		end
+	end
+	if detail.level > 0 then
+		local critical = detail.level == 2
+		detail.coarse = detail.thin(detail.coarse, f - (critical and 20 or 90) * fps, motion.step)
+		detail.sparse = detail.thin(detail.sparse, math.min(detail.coarse, f - (critical and 60 or 210) * fps), fps)
+	end
+end
+
 local function clearPoses()
 	samples, candidates, births, generators = {}, {}, {}, {}
 	builders, switchable, empWatch = {}, {}, {}
 	poseStore, lastSample = nil, -1
+	detail.bytes, detail.coarse, detail.sparse, detail.level, detail.decoded = 0, 0, 0, 0, {}
+	motion.from, motion.to = { heading = {}, aim = {} }, { heading = {}, aim = {} }
 	motion.ticks, motion.anchors = {}, {}
 end
 
@@ -1884,6 +1950,7 @@ local function recordEMP(tick)
 			-- The first result also includes unfinished units. Only the second means stunned.
 			local _, stunned = Spring.GetUnitIsStunned(id)
 			tick.emp = tick.emp or {}
+			tick.cost = tick.cost + 80
 			tick.emp[id] = (stunned and -damage or damage) / maximum
 		else
 			empWatch[id] = nil
@@ -1893,9 +1960,9 @@ end
 
 -- Store one emission per working builder. The particles in flight are reconstructed from their launch frame.
 local nanoStride, maxStreams, maxFlight = 9, 128, 60
-local function recordNano(tick, previous)
+local function recordNano(tick)
 	local n = 0
-	local streams = previous and previous.streams
+	local streams = detail.streams
 	for id, defID in pairs(builders) do
 		local target = Spring.GetUnitIsBuilding(id)
 		if target and Spring.GetUnitDefID(id) == defID and (Spring.GetUnitCurrentBuildPower(id) or 0) > 0 then
@@ -1909,7 +1976,6 @@ local function recordNano(tick, previous)
 				_, _, _, x, y, z = Spring.GetUnitPosition(id, true)
 			end
 			if x and tx then
-				streams = streams or {}
 				streams[n + 1], streams[n + 2], streams[n + 3] = x, y, z
 				streams[n + 4], streams[n + 5], streams[n + 6] = tx, ty, tz
 				streams[n + 7], streams[n + 8] = Spring.GetUnitTeam(id), id
@@ -1922,7 +1988,11 @@ local function recordNano(tick, previous)
 		end
 	end
 	if n > 0 then
-		tick.streams, tick.streamSize = streams, n
+		for i = #streams, n + 1, -1 do
+			streams[i] = nil
+		end
+		tick.streams = VFS.PackF32(streams)
+		tick.cost = tick.cost + 32 + #tick.streams
 	end
 end
 
@@ -2000,7 +2070,7 @@ function motion.loop(model)
 	local first, costs = poses[1], {}
 	local best, worst = math.huge, 0 ---@type number, number
 	for j = 5, #poses do
-		local pose, cost = poses[j], 0
+		local pose, cost = poses[j], 0.0
 		for i = 1, #model.lists do
 			if not turning[i] then
 				local n = 5 + (i - 1) * 8
@@ -2072,6 +2142,15 @@ function motion.learn(model, id, defID, packed, f)
 	end
 end
 
+function detail.save(tick, id, packed)
+	if packed then
+		tick[id] = packed
+		local size = #packed + 112
+		tick.cost = tick.cost + size
+		detail.bytes = detail.bytes + size
+	end
+end
+
 function widget:GameFrame(f)
 	if f % fps == 0 then
 		sampleStats(f)
@@ -2086,6 +2165,9 @@ function widget:GameFrame(f)
 	if not store or not store.liveList or not store.liveCount or not store.tDef or not store.tX or not store.tZ then
 		return
 	end
+	if not poseStore then
+		detail.coarse, detail.sparse = f - f % fps, f - f % fps
+	end
 	if not poseStore or f % motion.step == 0 then
 		selectUnits(store)
 	end
@@ -2093,10 +2175,11 @@ function widget:GameFrame(f)
 	if f % motion.step == 0 and packPose and unpackPose then
 		motion.record(store, f)
 	end
-	local tick = { frame = f, generators = generators, charge = {} }
+	local tick = { frame = f, generators = generators, charge = {}, cost = 448 }
 	local slot = (f / poseStep) % poseSlots
+	detail.remove(slot)
 	recordEMP(tick)
-	recordNano(tick, samples[slot])
+	recordNano(tick)
 	samples[slot] = tick
 	-- PIP has no shield history. Sample stationary generators too, independent
 	-- of the pose budget, and never query the live unit during playback.
@@ -2105,10 +2188,13 @@ function widget:GameFrame(f)
 			local enabled, power = Spring.GetUnitShieldState(id)
 			local capacity = tonumber(UnitDefs[defID].customParams.shield_power)
 			if enabled and enabled ~= 0 and power and capacity and capacity > 0 then
+				tick.cost = tick.cost + 80
 				tick.charge[id] = math.max(0, math.min(1, power / capacity))
 			end
 		end
 	end
+	detail.bytes = detail.bytes + tick.cost
+	detail.manage(f)
 	if not getPieceMatrix or not gl.UnitPiece or not packPose or not unpackPose then
 		return
 	end
@@ -2127,7 +2213,7 @@ function widget:GameFrame(f)
 			end
 			if model and #model.pieces <= remaining then
 				local packed = recordPose(id, defID, model)
-				tick[id] = packed
+				detail.save(tick, id, packed)
 				remaining = remaining - #model.pieces
 				if packed and (model.walk == nil or model.provisional or not model.rest) then
 					motion.learn(model, id, defID, packed, f)
@@ -2145,7 +2231,7 @@ function widget:GameFrame(f)
 					compiled = compiled + 1
 				end
 				if model then
-					tick[id] = recordPose(id, defID, model)
+					detail.save(tick, id, recordPose(id, defID, model))
 				end
 			end
 		end
@@ -2175,14 +2261,30 @@ local function sampleAt(f)
 	return tick and tick.frame == f and tick or nil
 end
 
+-- Only keep decoded float arrays for one flight window. Reuse the last
+-- recorded emitter in sparse history to avoid flashing streams on and off.
+function detail.emissions(f)
+	local base = f - f % detail.step(f)
+	local tick = sampleAt(base)
+	if tick and tick.streams then
+		local slot = (base / poseStep) % (maxFlight / poseStep + 1)
+		local cached = detail.decoded[slot]
+		if not cached or cached.tick ~= tick then
+			local decode = VFS.UnpackF32 ---@type fun(data:string, start:integer, count:integer):number[]
+			cached = { tick = tick, values = decode(tick.streams, 1, -1) }
+			detail.decoded[slot] = cached
+		end
+		return cached.values
+	end
+end
+
 -- Match BAR's four elmos per frame. Seeds stay fixed while scrubbing or playing backwards.
 local function drawNano(base)
 	local budget = 1600
 	for f = base, base - maxFlight, -poseStep do
-		local tick = sampleAt(f)
-		local streams = tick and tick.streams
+		local streams = detail.emissions(f)
 		if streams then
-			for i = 1, tick.streamSize, nanoStride do
+			for i = 1, #streams, nanoStride do
 				local x, y, z = streams[i], streams[i + 1], streams[i + 2]
 				local dx, dy, dz = streams[i + 3] - x, streams[i + 4] - y, streams[i + 5] - z
 				local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
@@ -2254,10 +2356,14 @@ local function applyPose(unit, id)
 	if not model or not poseStore or poseStore ~= WG.pipHistoryStore then
 		return
 	end
-	local step = poseStep
+	local step = detail.step(frame)
 	local f = math.floor(frame / step) * step
 	local from, to = poseAt(id, f), poseAt(id, f + step)
-	if (not from or (not to and f % motion.step == 0)) and motion.hasDoors(UnitDefs[unit.defID]) then
+	if
+		step < motion.step
+		and (not from or (not to and f % motion.step == 0))
+		and motion.hasDoors(UnitDefs[unit.defID])
+	then
 		step = motion.step
 		f = math.floor(frame / step) * step
 		from, to = poseAt(id, f), poseAt(id, f + step)
@@ -2718,6 +2824,7 @@ end
 ---@field canFly boolean
 ---@field floatOnWater boolean
 ---@field wantedHeight number
+---@field height number?
 ---@field isBuilding boolean
 ---@field isFactory boolean?
 ---@field onOffable boolean?
@@ -3077,7 +3184,7 @@ end
 local function collectUnits(state)
 	local cx, cy, cz = Spring.GetCameraPosition()
 	prepareIcons()
-	local tick = poseStore == state.store and sampleAt(math.floor(frame / poseStep) * poseStep)
+	local tick = poseStore == state.store and sampleAt(frame - frame % detail.step(frame))
 	local base = math.floor(frame / motion.step) * motion.step
 	local from, to
 	if poseStore == state.store then
@@ -3264,10 +3371,8 @@ local function drawBars(count, baseSize, baseHeight, variable, atlas)
 	for i = 1, count do
 		local unit = visibleUnits[i]
 		---@cast unit -nil
-		local def = UnitDefs[unit.defID]
-		---@cast def -nil
-		local params = def.customParams ---@type table
-		if unit.distanceSq < 3800 ^ 2 and not params.nohealthbars and (unit.health > 0 or unit.build < 1) then
+		local def = UnitDefs[unit.defID] ---@type RewindUnitDef
+		if unit.distanceSq < 3800 ^ 2 and not def.customParams.nohealthbars and (unit.health > 0 or unit.build < 1) then
 			local building = unit.build > 0 and unit.build < 1
 			local hurt = unit.health > 0 and unit.health < 0.99 and (not building or unit.health < unit.build - 0.03)
 			local shield = unit.charge and unit.charge < 0.99

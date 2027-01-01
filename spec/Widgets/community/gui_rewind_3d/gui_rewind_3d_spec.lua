@@ -227,9 +227,11 @@ local function setupAnimation()
 			data[#data + 1] = { unpack(values) }
 			return tostring(#data)
 		end
+		env.VFS.PackF32 = env.VFS.PackS16
 		env.VFS.UnpackS16 = function(key)
 			return data[tonumber(key)]
 		end
+		env.VFS.UnpackF32 = env.VFS.UnpackS16
 		env.gl.CreateList = function(_, _, p)
 			return state.fail == p and 0 or p
 		end
@@ -1594,6 +1596,47 @@ describe("3D Rewind", function()
 		widget:Update(0.1)
 		widget:DrawPreDecals()
 		assert.same({}, bars)
+	end)
+
+	it("thins older samples first while preserving recent poses and interpolating sparse poses", function()
+		-- The foot is at 0, 30, 15 and 60 at frames 900, 903, 915 and 930 respectively.
+		---@return number
+		local function at903(sharedMiB, now)
+			local widget, state, _, env = setupAnimation()
+			env.Spring.GetLuaMemUsage = function()
+				return 200 * 1024, 0, sharedMiB * 1024
+			end
+			for _, pair in ipairs({ { 900, 900 }, { 903, 930 }, { 915, 915 }, { 930, 960 } }) do
+				state.time = pair[2]
+				widget:GameFrame(pair[1])
+			end
+			widget:GameFrame(now)
+			state.dead = true
+			widget:MousePress(438, 48, 1)
+			widget:Update(0.1)
+			widget:DrawPreDecals()
+			return state.lists[1][13]
+		end
+		assert.near(30, at903(600, 8400), 1e-6)
+		assert.near(30, at903(1320, 1200), 1e-6)
+		assert.near(3, at903(1150, 4500), 1e-6)
+		assert.near(6, at903(1320, 4500), 1e-6)
+	end)
+
+	it("restores the fine interval when recording starts again after a seek", function()
+		local widget, state, _, env = setupAnimation()
+		env.Spring.GetLuaMemUsage = function()
+			return 0, 0, 1350 * 1024
+		end
+		widget:GameFrame(900)
+		widget:GameFrame(4500)
+		widget:GameFrame(900)
+		state.time = 930
+		widget:GameFrame(903)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.equal(30, state.lists[1][13])
 	end)
 
 	it("reconstructs nano flight from the recorded emitter after seeking backwards", function()

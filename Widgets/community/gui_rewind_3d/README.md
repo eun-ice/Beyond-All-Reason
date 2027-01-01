@@ -31,6 +31,17 @@ The historical player list is read-only. It needs the built-in AdvPlayersList wi
 
 Unit animations, nano emissions, EMP and shield charge are recorded for up to five minutes. The nearest units get detailed animations. Solar panels, factory doors and retractable weapons are sampled twice per second even away from the camera. Nano particles are reconstructed from the recorded positions. Other units face the way they did, walk with a cycle learned from their type and turn their weapon towards their target, so their steps and aim are approximate. Some shots may be missing or approximate.
 
+### Memory and detail
+
+The widget packs builder emissions into 32-bit floats. It keeps up to 10 samples per second for nearby poses, emissions, shield charge and EMP. When memory use rises, it discards intermediate samples starting at the oldest end of the five-minute window. Playback interpolates poses and reconstructs particle streams between retained samples. PIP positions and the shared timeline are unchanged.
+
+| Trigger (either value) | Full detail | 2 samples/s | 1 sample/s |
+| --- | --- | --- | --- |
+| Estimated detail buffer ≥96 MiB or shared Lua ≥1080 MiB | Last 90 s | 90–210 s ago | Earlier |
+| Estimated detail buffer ≥144 MiB or shared Lua ≥1280 MiB | Last 20 s | 20–60 s ago | Earlier |
+
+These are soft thresholds. The estimate counts repeated poses conservatively. The engine reports memory across all Lua states. Graphics textures and system RAM are separate. Once both readings fall below 80 and 1000 MiB respectively, new samples can age without further thinning. Discarded detail cannot be recovered.
+
 ## Manual installation
 
 Copy the entire `gui_rewind_3d` folder into `LuaUI/Widgets/` in your BAR data directory, then reload LuaUI or restart the match. Keep both **3D Rewind** and **3D Rewind HUD** enabled.
