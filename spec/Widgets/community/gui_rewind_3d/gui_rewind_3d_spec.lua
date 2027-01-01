@@ -390,6 +390,44 @@ describe("3D Rewind", function()
 		assert.same({ 1, 3 }, state.deleted)
 	end)
 
+	it("replays aircraft height and bank without blending across a new lifetime", function()
+		for _, replaced in ipairs({ false, true }) do
+			local widget, state, graphics, env = setupAnimation()
+			local def = env.UnitDefs[1]
+			def.canFly, def.isBuilding, def.wantedHeight = true, false, 200
+			local height
+			graphics.Translate = function(x, y, z)
+				if x == 50 and z == 80 then
+					height = y
+				end
+			end
+			env.Spring.GetUnitPosition = function()
+				assert.is_false(state.dead == true)
+				return 50, state.time == 900 and 12 or 112, 80
+			end
+			env.Spring.GetUnitDirection = function()
+				assert.is_false(state.dead == true)
+				if env.Spring.GetGameFrame() == 900 then
+					return 0, 0, 1, -1, 0, 0, 0, 1, 0
+				end
+				return 0, 0, 1, 0, -1, 0, -1, 0, 0
+			end
+			widget:GameFrame(900)
+			state.time = 915
+			if replaced then
+				widget:UnitCreated(12)
+			end
+			widget:GameFrame(915)
+			state.dead = true
+			widget:MousePress(438, 48, 1)
+			widget:Update(0.25)
+			widget:DrawPreDecals()
+			assert.equal(replaced and 12 or 62, height)
+			assert.near(replaced and 1 or math.sqrt(0.5), state.matrix[1], 0.0001)
+			assert.near(replaced and 0 or math.sqrt(0.5), state.matrix[2], 0.0001)
+		end
+	end)
+
 	it("keeps a reused unit ID from blending with the previous pose", function()
 		local widget, state = setupAnimation()
 		widget:GameFrame(900)
@@ -515,7 +553,7 @@ describe("3D Rewind", function()
 		assert.is_true(w:IsAbove(600, 35))
 		assert.is_truthy(w:GetTooltip(600, 35):find("gui_rewind_3d.open"))
 		local vertices = 0
-		graphics.Vertex = function(x, y, z)
+		graphics.Vertex = function(_, _, _)
 			vertices = vertices + 1
 		end
 		graphics.Text = function()
@@ -777,6 +815,13 @@ describe("3D Rewind", function()
 		SpecEnv.include(env, "Widgets/community/gui_rewind_3d/gui_rewind_3d_hud.lua")
 		local overlay = env.widget
 		overlay:Initialize()
+		local captures = 0
+		env.WG.rewind3dOverlay.captureEdge = function()
+			captures = captures + 1
+		end
+		overlay:DrawWorldPreUnit()
+		overlay:DrawWorldPreUnit()
+		assert.equal(1, captures)
 		local state = {
 			store = store,
 			ResourcesAt = function(_, team, at, r)
@@ -1344,6 +1389,30 @@ describe("3D Rewind", function()
 		assert.same({ 1, 4 }, state.features)
 	end)
 
+	it("only captures the map extension at a visible map edge, before live units", function()
+		local widget, _, graphics, env = setupViewer()
+		local overlay, edge, copies = {}, false, 0
+		env.WG.rewind3dOverlay, env.WG.mapedgeextension = overlay, {}
+		env.Spring.GetGroundExtremes = function()
+			return 0, 500
+		end
+		env.Spring.IsAABBInView = function()
+			return edge
+		end
+		env.Game.mapSizeX, env.Game.mapSizeZ = 8192, 8192
+		graphics.CopyToTexture = function()
+			copies = copies + 1
+		end
+		widget:DrawPreDecals()
+		assert.is_nil(overlay.captureEdge)
+		edge = true
+		widget:DrawPreDecals()
+		assert.is_function(overlay.captureEdge)
+		local before = copies
+		overlay.captureEdge()
+		assert.equal(before + 1, copies)
+	end)
+
 	it("hides current ground shadows until Escape or loss of full vision", function()
 		local widget, state = setupViewer()
 		assert.equal(0, state.density)
@@ -1553,6 +1622,27 @@ describe("3D Rewind", function()
 			widget:DrawPreDecals()
 			assert.near(7.5, state.lists[1][13], 1e-6)
 		end
+	end)
+
+	it("refines PIP health and construction levels without querying a live unit when seeking", function()
+		local widget, state, _, env = setupAnimation()
+		local store = state.view.store
+		store.opts, store.tBld, store.tHp = { hpStates = 16 }, { [12] = 7 }, { [12] = 5 }
+		state.view.outBuild, state.view.outHealth = { 7 / 15 }, { 100 / 3 }
+		env.Spring.GetUnitHealth = function()
+			assert.is_false(state.dead == true)
+			return 321, 1000, 0, 0, 0.486
+		end
+		widget:GameFrame(900)
+		state.dead = true
+		widget:DrawPreDecals()
+		assert.near(0.486, state.condition[1], 0.00004)
+		assert.near(0.321, state.condition[2], 0.00004)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.1)
+		widget:DrawPreDecals()
+		assert.near(7 / 15, state.condition[1], 1e-6)
+		assert.near(1 / 3, state.condition[2], 1e-6)
 	end)
 
 	it("replays EMP, stun and recovery at the recorded tick, without live health queries", function()

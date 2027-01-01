@@ -32,6 +32,7 @@ local function discardRenderer()
 end
 
 function api.close()
+	api.captureEdge = nil
 	discardRenderer()
 	if releasePanel then
 		releasePanel(list)
@@ -366,6 +367,14 @@ function widget:MousePress(x, y, button)
 		) or (x > right - 45 * awards.scale and y > top - 40 * awards.scale)
 	end
 	return false
+end
+
+function widget:DrawWorldPreUnit()
+	local capture = api.captureEdge ---@type (fun())?
+	if capture then
+		api.captureEdge = nil
+		capture()
+	end
 end
 
 function widget:Initialize()

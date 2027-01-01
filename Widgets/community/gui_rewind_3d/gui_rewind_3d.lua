@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.10.0",
+		version = "0.11.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -709,10 +709,11 @@ local motion = {
 	anchors = {}, ---@type table<integer, number|false>
 	weapons = {}, ---@type table<integer, integer>
 	tracks = {},
+	flights = {},
 	headings = {},
 	aims = {},
-	from = { heading = {}, aim = {} },
-	to = { heading = {}, aim = {} },
+	from = { heading = {}, aim = {}, plane = {} },
+	to = { heading = {}, aim = {}, plane = {} },
 	scratch = {},
 	pieceNames = { "turret", "aimy1", "torso", "aimy", "head" },
 }
@@ -1404,6 +1405,7 @@ local function createShader()
 			// https://github.com/snowtarn/bar-web/tree/8ceb8ab/renderer/ts/webgl2/src/shaders
 			uniform sampler2D mapPicture;
 			uniform vec2 mapScale;
+			uniform float paralysis;
 			uniform vec4 condition; // construction, health, recent hit, stable paint seed
 			uniform float gameFrame;
 			uniform vec4 bursts[4]; // world position and inverse squared range
@@ -1554,6 +1556,17 @@ local function createShader()
 				}
 				if (team.a > 0.0) {
 					if (condition.x < 1.0) rgb = nanoframe(rgb, n);
+					// Approximate BAR's EMP overlay from the recorded charge and stun flag.
+					if (paralysis != 0.0) {
+						bool stunned = paralysis < 0.0;
+						float power = stunned ? 1.0 : min(1.0, paralysis * paralysis);
+						vec2 p = (relative.xz + relative.y * vec2(0.45, 0.82)) * 0.074;
+						float time = gameFrame * (stunned ? 0.052 : 0.012);
+						float noise = 0.72 * patches(p + time) + 0.28 * patches(p * 2.5 - time);
+						float arc = pow(max(0.0, 1.0 - abs(noise - 0.5) * 4.0), stunned ? 4.8 : 12.8);
+						if (stunned) rgb = mix(rgb, vec3(0.49, 0.43, 0.94), 0.35);
+						rgb += power * arc * vec3(0.68, 0.75, 1.0);
+					}
 					rgb += vec3(1.0, 0.49, 0.21) * condition.z * 0.52;
 				}
 				for (int i = 0; i < burstCount; ++i) {
@@ -1588,6 +1601,7 @@ local function createShader()
 	end
 	for _, name in ipairs({
 		"origin",
+		"paralysis",
 		"condition",
 		"mapScale",
 		"gameFrame",
@@ -1654,7 +1668,7 @@ local unpackPose = VFS.UnpackS16 ---@type fun(data: string, start: integer, coun
 
 -- Track the expensive part of the history without walking the ring or forcing a GC.
 -- Charge for hash entries and string headers even when Lua interns repeated poses.
-local detail = { bytes = 0, coarse = 0.0, sparse = 0.0, level = 0, decoded = {}, streams = {} }
+local detail = { values = {}, bytes = 0.0, coarse = 0.0, sparse = 0.0, level = 0, decoded = {}, streams = {} }
 
 function detail.remove(slot)
 	local old = samples[slot]
@@ -1678,10 +1692,16 @@ end
 function detail.thin(edge, limit, step)
 	local stop = math.min(edge + 3 * fps, limit - limit % fps)
 	for f = edge, stop - poseStep, poseStep do
-		if f % step ~= 0 then
-			local slot = (f / poseStep) % poseSlots
-			if samples[slot] and samples[slot].frame == f then
+		local slot = (f / poseStep) % poseSlots
+		local tick = samples[slot]
+		if tick and tick.frame == f then
+			if f % step ~= 0 then
 				detail.remove(slot)
+			elseif tick.vitals then
+				-- Coarse playback already uses PIP's more frequent health updates.
+				local size = 32 + #tick.vitals
+				tick.vitals = nil
+				tick.cost, detail.bytes = tick.cost - size, detail.bytes - size
 			end
 		end
 	end
@@ -1720,8 +1740,9 @@ local function clearPoses()
 	samples, candidates, births, generators = {}, {}, {}, {}
 	builders, switchable, empWatch = {}, {}, {}
 	poseStore, lastSample = nil, -1
+	detail.lastVitals, detail.data, detail.indices = nil, nil, nil
 	detail.bytes, detail.coarse, detail.sparse, detail.level, detail.decoded = 0, 0, 0, 0, {}
-	motion.from, motion.to = { heading = {}, aim = {} }, { heading = {}, aim = {} }
+	motion.from, motion.to = { heading = {}, aim = {}, plane = {} }, { heading = {}, aim = {}, plane = {} }
 	motion.ticks, motion.anchors = {}, {}
 end
 
@@ -1819,6 +1840,24 @@ local function cacheModel(id, defID)
 	return model
 end
 
+function motion.quaternion(a, d, g, b, e, h, c, f, j, s)
+	local x, y, z, w
+	if a + e + j > 0 then
+		x, y, z, w = h - f, c - g, d - b, s + a + e + j
+	elseif a > e and a > j then
+		x, y, z, w = s + a - e - j, b + d, c + g, h - f
+	elseif e > j then
+		x, y, z, w = b + d, s - a + e - j, f + h, c - g
+	else
+		x, y, z, w = c + g, f + h, s - a - e + j, d - b
+	end
+	if s == 0 then
+		x, y, z, w = 0, 0, 0, 1
+	end
+	local inv = 32767 / math.sqrt(x * x + y * y + z * z + w * w)
+	return x * inv, y * inv, z * inv, w * inv
+end
+
 -- Recoil returns column-major matrices with the parent transform applied.
 -- Pack each piece in 16 bytes: translation in 1/64 elmo, uniform scale
 -- in 1/4096 and a normalized quaternion. Skip outliers instead of wrapping.
@@ -1845,22 +1884,8 @@ local function recordPose(id, defID, model)
 		if math.max(math.abs(tx), math.abs(ty), math.abs(tz)) >= 512 or s >= 8 then
 			return
 		end
-		local x, y, z, w
-		if a + e + j > 0 then
-			x, y, z, w = h - f, c - g, d - b, s + a + e + j
-		elseif a > e and a > j then
-			x, y, z, w = s + a - e - j, b + d, c + g, h - f
-		elseif e > j then
-			x, y, z, w = b + d, s - a + e - j, f + h, c - g
-		else
-			x, y, z, w = c + g, f + h, s - a - e + j, d - b
-		end
-		if s == 0 then
-			x, y, z, w = 0, 0, 0, 1
-		end
-		local inv = 32767 / math.sqrt(x * x + y * y + z * z + w * w)
 		buf[n + 1], buf[n + 2], buf[n + 3], buf[n + 4] = tx * 64, ty * 64, tz * 64, s * 4096
-		buf[n + 5], buf[n + 6], buf[n + 7], buf[n + 8] = x * inv, y * inv, z * inv, w * inv
+		buf[n + 5], buf[n + 6], buf[n + 7], buf[n + 8] = motion.quaternion(a, d, g, b, e, h, c, f, j, s)
 		n = n + 8
 	end
 	return packPose(buf)
@@ -1875,6 +1900,59 @@ function motion.hasDoors(def)
 		or def.isFactory
 		or def.onOffable
 		or (def.isBuilding and (def.armoredMultiple or 1) < 1)
+end
+
+-- PIP normally rounds health and build progress to 16 levels. Refine a
+-- bounded subset, prioritizing construction. At most 1 KiB per pose tick.
+function detail.recordVitals(tick, store)
+	if not (packPose and unpackPose and store.tBld and store.tHp and store.opts and store.opts.hpStates) then
+		return
+	end
+	local top = store.opts.hpStates - 1
+	local values, n = detail.values, 0
+	for pass = 1, 2 do
+		local levels = pass == 1 and store.tBld or store.tHp
+		for id, level in pairs(levels) do
+			if level < top and id < 32768 and (pass == 1 or (store.tBld[id] or top) == top) then
+				local defID = store.tDef[id]
+				if defID and Spring.GetUnitDefID(id) == defID then
+					local hp, maximum, _, _, progress = Spring.GetUnitHealth(id)
+					if hp and maximum and maximum > 0 and progress then
+						values[n + 1], values[n + 2] = id, defID
+						values[n + 3] = math.floor(math.max(0, math.min(1, hp / maximum)) * 32767 + 0.5)
+						values[n + 4] = math.floor(math.max(0, math.min(1, progress)) * 32767 + 0.5)
+						n = n + 4
+						if n >= 512 then
+							break
+						end
+					end
+				end
+			end
+		end
+		if n >= 512 then
+			break
+		end
+	end
+	if n > 0 then
+		tick.vitals = motion.pack(values, n)
+		tick.cost = tick.cost + 32 + #tick.vitals
+	end
+end
+
+---@return table?, table?
+function detail.readVitals(tick)
+	local packed = tick and tick.vitals
+	if packed then
+		if packed ~= detail.lastVitals then
+			local data = unpackPose(packed, 1, -1)
+			local indices = {}
+			for i = 1, #data, 4 do
+				indices[data[i]] = i
+			end
+			detail.lastVitals, detail.data, detail.indices = packed, data, indices
+		end
+		return detail.data, detail.indices
+	end
 end
 
 -- Reuse the feeder's list instead of scanning the whole game every sample.
@@ -2003,17 +2081,37 @@ function motion.pack(list, count)
 	return count > 0 and packPose(list) or nil
 end
 
+-- Up to 512 aircraft at 2 Hz, 16 bytes per sample including identity.
+-- Recoil's model axes are -right, up and front, in that order.
+function motion.recordFlight(n, id, defID)
+	local _, y = Spring.GetUnitPosition(id)
+	if not y or math.abs(y) >= 8192 then
+		return n
+	end
+	local fx, fy, fz, rx, ry, rz, ux, uy, uz = Spring.GetUnitDirection(id)
+	if not uz then
+		return n
+	end
+	local buf = motion.flights
+	buf[n + 1], buf[n + 2], buf[n + 3], buf[n + 4] = id, defID, births[id] or 0, y * 4
+	buf[n + 5], buf[n + 6], buf[n + 7], buf[n + 8] = motion.quaternion(-rx, -ry, -rz, ux, uy, uz, fx, fy, fz, 1)
+	return n + 8
+end
+
 function motion.record(store, f)
 	local getHeading, getTarget, getPosition = Spring.GetUnitHeading, Spring.GetUnitWeaponTarget, Spring.GetUnitPosition
 	local headings, aims, anchors, weapons = motion.headings, motion.aims, motion.anchors, motion.weapons
 	local xs, zs = store.tPrevX or store.tX, store.tPrevZ or store.tZ
-	local headingCount, aimCount = 0, 0
+	local headingCount, aimCount, flightCount = 0, 0, 0
 	for i = 1, store.liveCount do
 		local id = store.liveList[i]
 		local defID = store.tDef[id]
 		local def = UnitDefs[defID] ---@type RewindUnitDef?
 		-- IDs and headings share one signed 16-bit stream.
 		if def and id < 32768 then
+			if def.canFly and flightCount < 512 * 8 then
+				flightCount = motion.recordFlight(flightCount, id, defID)
+			end
 			if (def.speed or 0) > 0 or def.canFly then
 				local heading = headingCount < 8192 and getHeading(id)
 				if heading then
@@ -2053,6 +2151,7 @@ function motion.record(store, f)
 		frame = f,
 		headings = motion.pack(headings, headingCount),
 		aims = motion.pack(aims, aimCount),
+		flights = motion.pack(motion.flights, flightCount),
 	}
 end
 
@@ -2180,6 +2279,7 @@ function widget:GameFrame(f)
 	detail.remove(slot)
 	recordEMP(tick)
 	recordNano(tick)
+	detail.recordVitals(tick, store)
 	samples[slot] = tick
 	-- PIP has no shield history. Sample stationary generators too, independent
 	-- of the pose budget, and never query the live unit during playback.
@@ -2333,17 +2433,22 @@ end
 
 -- Interpolate the shortest arc, including through the +/-180 degree seam.
 -- A normalized quaternion keeps a rotating part rigid between samples.
-local function pieceMatrix(m, a, b, n, t)
+function motion.rotation(m, a, b, n, other, t, s)
 	local u = 1 - t
 	local x, y, z, w = a[n + 5], a[n + 6], a[n + 7], a[n + 8]
-	local bx, by, bz, bw = b[n + 5], b[n + 6], b[n + 7], b[n + 8]
+	local bx, by, bz, bw = b[other + 5], b[other + 6], b[other + 7], b[other + 8]
 	local v = x * bx + y * by + z * bz + w * bw < 0 and -t or t
 	x, y, z, w = u * x + v * bx, u * y + v * by, u * z + v * bz, u * w + v * bw
-	local s = (u * a[n + 4] + t * b[n + 4]) / 4096
 	local k = 2 * s / (x * x + y * y + z * z + w * w)
 	m[1], m[2], m[3], m[4] = s - k * (y * y + z * z), k * (x * y + z * w), k * (x * z - y * w), 0
 	m[5], m[6], m[7], m[8] = k * (x * y - z * w), s - k * (x * x + z * z), k * (y * z + x * w), 0
 	m[9], m[10], m[11], m[12] = k * (x * z + y * w), k * (y * z - x * w), s - k * (x * x + y * y), 0
+end
+
+local function pieceMatrix(m, a, b, n, t)
+	local u = 1 - t
+	local s = (u * a[n + 4] + t * b[n + 4]) / 4096
+	motion.rotation(m, a, b, n, n, t, s)
 	u, t = u / 64, t / 64
 	m[13], m[14], m[15], m[16] =
 		u * a[n + 1] + t * b[n + 1], u * a[n + 2] + t * b[n + 2], u * a[n + 3] + t * b[n + 3], 1
@@ -2412,12 +2517,22 @@ end
 
 -- Unpack the samples of one tick into ID lookups, reusing the two tables while playback advances.
 function motion.at(slot, f)
-	local tick = motion.ticks[(f / motion.step) % motion.slots]
+	local tick = motion.ticks[(f / motion.step) % motion.slots] ---@type table?
 	if tick and tick.frame ~= f then
 		tick = nil
 	end
 	if slot.tick ~= tick then
 		slot.tick = tick
+		for id in pairs(slot.plane) do
+			slot.plane[id] = nil
+		end
+		local flights = tick and tick.flights and unpackPose(tick.flights, 1, -1) ---@type number[]?
+		slot.flights = flights
+		if flights then
+			for i = 1, #flights, 8 do
+				slot.plane[flights[i]] = i - 1
+			end
+		end
 		for _, kind in ipairs({ "heading", "aim" }) do
 			local lookup = slot[kind]
 			for id in pairs(lookup) do
@@ -2431,6 +2546,21 @@ function motion.at(slot, f)
 		end
 	end
 	return tick and slot
+end
+
+---@return number?, number[]?, number[]?, integer?, integer?
+function motion.flight(id, defID, from, to, t)
+	local n = from and from.plane[id]
+	if not n or from.flights[n + 2] ~= defID then
+		return
+	end
+	local a = from.flights
+	local other = to and to.plane[id]
+	local b = to and to.flights
+	if not other or b[other + 2] ~= defID or b[other + 3] ~= a[n + 3] then
+		b, other = a, n
+	end
+	return ((1 - t) * a[n + 4] + t * b[other + 4]) * 0.25, a, b, n, other
 end
 
 -- Facing and weapon aim in degrees at the viewed frame. Nil where nothing was sampled.
@@ -2582,6 +2712,11 @@ local function createGroundShader()
 				}
 				float depth = texture(depthTex, uv).r;
 				gl_FragDepth = depth;
+				if (heightPass == 2) {
+					// Only the empty background may come from the later map-edge pass.
+					if (depth >= 1.0) discard;
+					return;
+				}
 				if (sunlight.w > 0.0 && depth < 1.0) {
 					float z = clip01 == 1 ? depth : depth * 2.0 - 1.0;
 					vec4 world = inverseVP * vec4(uv * 2.0 - 1.0, z, 1.0);
@@ -2864,6 +2999,8 @@ end
 ---@field health number
 ---@field build number
 ---@field flash number
+---@field flying boolean
+---@field rotation Matrix4x4?
 ---@field tilt number?
 ---@field axisX number
 ---@field axisZ number
@@ -3185,6 +3322,8 @@ local function collectUnits(state)
 	local cx, cy, cz = Spring.GetCameraPosition()
 	prepareIcons()
 	local tick = poseStore == state.store and sampleAt(frame - frame % detail.step(frame))
+	-- A sparse sample can predate a hit or completion that PIP already knows about.
+	local vitals, indices = detail.readVitals(detail.step(frame) == poseStep and tick)
 	local base = math.floor(frame / motion.step) * motion.step
 	local from, to
 	if poseStore == state.store then
@@ -3204,12 +3343,21 @@ local function collectUnits(state)
 				occupySpot(x, z, def.needGeo == true)
 			end
 			local y = getGroundHeight(x, z) ---@type number
+			local a, b, n, other ---@type number[]?, number[]?, integer?, integer?
+			local t = (frame - base) / motion.step
 			if def.canFly then
-				y = math.max(0, y) + def.wantedHeight
+				local altitude
+				altitude, a, b, n, other = motion.flight(id, defID, from, to, t)
+				y = altitude or (math.max(0, y) + def.wantedHeight)
 			elseif def.floatOnWater then
 				y = math.max(0, y)
 			end
 			local build = state.outBuild and state.outBuild[i] or 1
+			local health = (state.outHealth and state.outHealth[i] or 100) * 0.01
+			local index = indices and indices[id]
+			if vitals and index and vitals[index + 1] == defID then
+				health, build = vitals[index + 2] / 32767, vitals[index + 3] / 32767
+			end
 			local charge = nil
 			if tick and tick.generators[id] == defID and build >= 1 then
 				charge = tick.charge[id]
@@ -3228,7 +3376,7 @@ local function collectUnits(state)
 				unit.normalMap = def.customParams.normaltex or false
 				unit.height = modelHeight(defID, def.radius)
 				unit.seed = (id * 0.61803398875) % 1
-				unit.health = (state.outHealth and state.outHealth[i] or 100) * 0.01
+				unit.health = health
 				unit.build, unit.charge = build, charge
 				unit.emp = tick and tick.emp and tick.emp[id] or nil
 				unit.flash = state.flashes and state.flashes[id] or 0
@@ -3241,14 +3389,21 @@ local function collectUnits(state)
 					local posed = unit.lists ~= nil
 					if not posed then
 						local track = motion.follow(state, id, x, z)
-						local heading, aim = motion.facing(id, from, to, (frame - base) / motion.step)
+						local heading, aim = motion.facing(id, from, to, t)
 						unit.angle = heading or track.heading or 0
 						unit.aim = aim and aim - unit.angle or 0
 						unit.gait = math.min(1, math.max(0, (track.speed - 0.05) * 4))
 						applyClip(unit, id)
 					end
 					unit.tilt = nil
-					if not (def.canFly or def.floatOnWater or def.isBuilding) then
+					unit.flying = a ~= nil
+					if a then
+						local rotation = unit.rotation or {}
+						---@cast rotation Matrix4x4
+						unit.rotation = rotation
+						motion.rotation(rotation, a, b, n, other, t, 1)
+						rotation[13], rotation[14], rotation[15], rotation[16] = 0, 0, 0, 1
+					elseif not (def.canFly or def.floatOnWater or def.isBuilding) then
 						local nx, ny, nz
 						if posed then
 							nx, nz = unit.nx, unit.nz
@@ -3276,6 +3431,7 @@ local function collectUnits(state)
 end
 
 local function drawModels(count, shadows)
+	local lastParalysis
 	local currentNormal ---@type string|false|nil
 	for i = 1, count do
 		local unit = visibleUnits[i]
@@ -3286,10 +3442,19 @@ local function drawModels(count, shadows)
 			if unit.tilt then
 				gl.Rotate(unit.tilt, unit.axisX, 0, unit.axisZ)
 			end
-			gl.Rotate(unit.angle, 0, 1, 0)
+			if unit.flying and unit.rotation then
+				gl.MultMatrix(unit.rotation)
+			else
+				gl.Rotate(unit.angle, 0, 1, 0)
+			end
 			gl.Uniform(uniforms.origin, unit.x, unit.y, unit.z, unit.height)
 			gl.Uniform(uniforms.anchor, groundHeights and unit.anchor and 1 or 0)
 			if not shadows then
+				local paralysis = unit.emp or 0
+				if lastParalysis ~= paralysis then
+					gl.Uniform(uniforms.paralysis, paralysis)
+					lastParalysis = paralysis
+				end
 				gl.Uniform(uniforms.condition, unit.build, unit.health, unit.flash, unit.seed)
 				local r, g, b = Spring.GetTeamColor(unit.team)
 				gl.Uniform(uniforms.team, r or 1, g or 1, b or 1, 1)
@@ -3681,6 +3846,38 @@ local function prepareGround(stationary)
 	gl.DepthTest(GL.LEQUAL)
 end
 
+-- Map Edge Extension draws at layer 0, after DrawPreDecals. The HUD can
+-- composite at layer -5 while live units and features are still absent.
+function tab.edgeVisible()
+	local x, z = Game.mapSizeX, Game.mapSizeZ ---@type number, number
+	local visibleBox = Spring.IsAABBInView
+	local low, high = Spring.GetGroundExtremes()
+	return visibleBox(-x, low, -z, 0, high, 2 * z)
+		or visibleBox(x, low, -z, 2 * x, high, 2 * z)
+		or visibleBox(0, low, -z, x, high, 0)
+		or visibleBox(0, low, z, x, high, 2 * z)
+end
+
+function tab.captureEdge()
+	if not captured or not scene or not groundDepth or not groundShader or not fullView() then
+		return
+	end
+	gl.DepthTest(false)
+	gl.DepthMask(false)
+	gl.Blending(false)
+	gl.UseShader(groundShader)
+	gl.UniformInt(uniforms.heightPass, 2)
+	gl.Texture(0, scene)
+	gl.Texture(1, groundDepth)
+	gl.TexRect(-1, -1, 1, 1, 0, 0, 1, 1)
+	gl.Texture(1, false)
+	gl.Texture(0, false)
+	gl.UniformInt(uniforms.heightPass, 0)
+	gl.UseShader(0)
+	gl.Blending(true)
+	gl.CopyToTexture(scene, 0, 0, vpx, vpy, width, height)
+end
+
 -- Capture before live scars, ground flashes and contact shadows.
 function widget:DrawPreDecals()
 	captured = false
@@ -3721,6 +3918,10 @@ function widget:DrawPreDecals()
 	sceneFrame = frame
 	gl.CopyToTexture(scene, 0, 0, vpx, vpy, width, height)
 	captured = true
+	local overlay = WG.rewind3dOverlay ---@type table?
+	if overlay and WG.mapedgeextension and groundDepth and tab.edgeVisible() then
+		overlay.captureEdge = tab.captureEdge
+	end
 end
 
 -- Present after DrawScreenEffects has finished adding live health bars and effects.
@@ -3733,7 +3934,7 @@ local function presentScene()
 	gl.Texture(scene)
 	-- The live frame was sharpened before this callin. Treat the recorded one alike.
 	local sharpness = sharpenShader and WG.cas and WG.cas.getSharpness and WG.cas.getSharpness()
-	if sharpness and sharpness > 0 then
+	if sharpenShader and sharpness and sharpness > 0 then
 		gl.UseShader(sharpenShader)
 		gl.Uniform(uniforms.strength, -1 / (8 - 3 * math.min(sharpness, 2)))
 		gl.UniformInt(uniforms.offset, vpx, vpy)

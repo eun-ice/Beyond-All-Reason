@@ -1,12 +1,12 @@
 {
   "id": "gui_rewind_3d",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "display_name": "3D Rewind",
   "author": "eun-ice",
   "discord_link": "",
   "github_link": "https://github.com/eun-ice/Beyond-All-Reason/tree/feat/replay-rewind-3d",
   "description": "Revisit a fight in 3D while spectating or watching a replay. Scrub through recorded positions, play backwards and move the camera freely. Requires full vision and the Picture-in-Picture history.",
-  "last_updated": "2027-01-01T21:32:30.000Z",
+  "last_updated": "2027-01-01T21:37:12.000Z",
   "keybindings": [
     { "action": "rewind3d", "defaultKeysets": ["Ctrl+Shift+F9"] }
   ]
