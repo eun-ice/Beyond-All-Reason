@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.15.0",
+		version = "0.16.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -65,8 +65,8 @@ local frame, first, last, rate = 0, 0, 0, 0 ---@type number, number, number, num
 local dragging, captured = false, false
 local title, liveLabel
 local fps = Game.gameSpeed
-local panelWidth, panelHeight = 590, 72
-local trackLeft, trackRight = 146, 476
+local panelWidth, panelHeight = replay and 714 or 590, 72
+local trackLeft, trackRight = replay and 208 or 146, replay and 538 or 476
 local tab = { left = 0, right = 0, bottom = 0, top = 0 }
 
 function tab.visible()
@@ -237,30 +237,49 @@ function tab.cached()
 	return store and store.rewindCache
 end
 
-function tab.stopCatchup()
-	if tab.speed then
-		local wanted = Spring.GetGameSpeed()
-		if wanted == 10 then
-			Spring.SendCommands("setspeed " .. tab.speed)
+-- GetGameSpeed reports synced pause. Local demo pause is in GetGameState.
+function tab.stopFastForward()
+	local saved = tab.fast
+	if not saved then
+		return
+	end
+	tab.fast = nil
+	local speed = Spring.GetGameSpeed()
+	if speed == 10 or (not saved.started and speed == saved.speed) then
+		Spring.SendCommands("setspeed " .. saved.speed)
+		if saved.paused then
+			Spring.SendCommands("pause 1")
 		end
-		tab.speed = nil
 	end
 end
 
-function tab.catchup()
-	-- A locally paused demo can still report paused=false. Wait for an
-	-- advancing simulation frame before changing the replay speed.
-	local live = tab.cached() and Spring.GetGameFrame()
-	local advancing = live and tab.live and live > tab.live
-	tab.live = live
-	if not live or dragging or frame <= live + fps then
-		tab.stopCatchup()
-	elseif advancing and not tab.speed and Spring.GetGameSpeed then
-		local wanted, _, paused = Spring.GetGameSpeed()
-		if not paused and wanted and wanted < 10 then
-			tab.speed = wanted
-			Spring.SendCommands("setspeed 10")
-		end
+function tab.fastForward()
+	if tab.fast then
+		tab.stopFastForward()
+		return
+	end
+	local speed = Spring.GetGameSpeed()
+	local _, _, paused = Spring.GetGameState()
+	tab.fast = { speed = speed, paused = paused }
+	Spring.SendCommands("setspeed 10")
+	if paused then
+		Spring.SendCommands("pause 0")
+	end
+end
+
+function tab.checkSpeed()
+	if not tab.fast then
+		return
+	end
+	local speed = Spring.GetGameSpeed()
+	local _, _, paused = Spring.GetGameState()
+	if speed == 10 and not paused then
+		tab.fast.started = true
+	elseif speed ~= 10 and (tab.fast.started or speed ~= tab.fast.speed) then
+		-- Respect a manual override from BAR's speed buttons.
+		tab.fast = nil
+	elseif tab.fast.started and paused then
+		tab.stopFastForward()
 	end
 end
 
@@ -824,8 +843,7 @@ do
 end
 
 local function close()
-	tab.live = nil
-	tab.stopCatchup()
+	tab.stopFastForward()
 	if tab.cached() then
 		tab.cached():release()
 	end
@@ -3624,7 +3642,7 @@ function widget:Update(dt)
 		close()
 		return
 	end
-	tab.catchup()
+	tab.checkSpeed()
 	if tab.cached() then
 		tab.cached():collect()
 	end
@@ -5468,7 +5486,13 @@ local function target(x, y)
 			return "controls"
 		end
 		if y >= 14 and y <= 58 then
-			if x >= 494 and x <= 578 then
+			if replay and x >= 135 and x <= 194 then
+				return "slow"
+			end
+			if replay and x >= 554 and x <= 626 then
+				return tab.fast and "stopFast" or "fast"
+			end
+			if x >= (replay and 630 or 494) and x <= panelWidth - 12 then
 				return "close"
 			end
 			if x >= 12 and x < 52 then
@@ -5504,7 +5528,7 @@ function widget:GetTooltip(x, y)
 			.. clockText(last)
 			.. (length and length > 0 and (" / " .. clockText(length * fps)) or "")
 			.. "\n"
-			.. label("catchup")
+			.. label("fast")
 	end
 	if item and item ~= "panel" then
 		return label(item)
@@ -5523,14 +5547,19 @@ local function rewindIcon(x, y)
 	triangle(x + 5, y, -1)
 end
 
+local function forwardIcon(x, y)
+	triangle(x - 5, y, 1)
+	triangle(x + 5, y, 1)
+end
+
 local function box(x, w, active, hovered)
 	local low, high
 	if active then
-		low, high = { 0.04, 0.27, 0.23, 1 }, { 0.1, 0.54, 0.46, 1 }
+		low, high = { 0.22, 0.22, 0.22, 1 }, { 0.52, 0.52, 0.52, 1 }
 	elseif hovered then
-		low, high = { 0.18, 0.2, 0.2, 1 }, { 0.42, 0.46, 0.46, 1 }
+		low, high = { 0.14, 0.14, 0.14, 1 }, { 0.38, 0.38, 0.38, 1 }
 	else
-		low, high = { 0.055, 0.055, 0.055, 1 }, { 0.24, 0.24, 0.24, 1 }
+		low, high = { 0, 0, 0, 1 }, { 0.2, 0.2, 0.2, 1 }
 	end
 	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
 	if draw and draw.Button then
@@ -5556,10 +5585,16 @@ local function drawPanel(hover)
 	box(53, 38, rate == 0, hover == "pause")
 	gl.Rect(66, 29, 70, 43)
 	gl.Rect(74, 29, 78, 43)
-	box(94, 38, rate > 0, hover == "play")
+	box(94, 38, rate == 1, hover == "play")
 	gl.BeginEnd(GL.TRIANGLES, triangle, 113, 36, 1)
-	box(494, 84, hover == "close", false)
-	rounded(508, 32, 516, 40, 4, { 0.34, 1, 0.55, 1 })
+	if replay then
+		box(135, 59, rate == 0.5, hover == "slow")
+		box(554, 72, tab.fast ~= nil, hover == "fast" or hover == "stopFast")
+		gl.BeginEnd(GL.TRIANGLES, forwardIcon, 572, 36)
+	end
+	local liveX = replay and 630 or 494
+	box(liveX, panelWidth - 12 - liveX, false, hover == "close")
+	rounded(liveX + 9, 32, liveX + 17, 40, 4, { 1, 0.78, 0.38, 1 })
 	local cursor = trackLeft + (trackRight - trackLeft) * (frame - first) / (last - first)
 	if draw and draw.Slider then
 		draw.Slider(trackLeft, 20, trackRight, 28)
@@ -5567,12 +5602,12 @@ local function drawPanel(hover)
 		rounded(trackLeft, 20, trackRight, 28, 2, { 0.25, 0.25, 0.25, 1 })
 	end
 	if cursor > trackLeft + 1 then
-		rounded(trackLeft, 21, cursor, 27, 1, { 0.1, 0.56, 0.48, 1 }, { 0.35, 0.92, 0.83, 1 })
+		rounded(trackLeft, 21, cursor, 27, 1, { 0.42, 0.42, 0.42, 1 }, { 0.83, 0.83, 0.83, 1 })
 	end
 	if detail.disk and detail.disk.loaded > 0 then
 		local live = trackLeft
 			+ (trackRight - trackLeft) * math.max(0, math.min(1, (Spring.GetGameFrame() - first) / (last - first)))
-		rounded(live - 2, 15, live + 2, 33, 1, { 0.34, 1, 0.55, 1 })
+		rounded(live - 2, 15, live + 2, 33, 1, { 1, 0.78, 0.38, 1 })
 	end
 	local grip = (hover == "controls" or dragging) and 8 or 6
 	if draw and draw.Slider and draw.SliderKnob then
@@ -5589,20 +5624,16 @@ local function drawPanel(hover)
 		font:Begin()
 		font:SetOutlineColor(0, 0, 0, 0.7)
 	end
-	hudText(font, liveLabel, 542, 30, 16, "co", 1, 1, 1, 52)
-	hudText(
-		font,
-		detail.disk and detail.disk.loaded > 0 and ("CACHE   " .. liveLabel .. " " .. clockText(Spring.GetGameFrame()))
-			or title,
-		trackLeft,
-		42,
-		16,
-		"o",
-		0.35,
-		0.92,
-		0.83,
-		155
-	)
+	if replay then
+		hudText(font, "0.5x", 164, 30, 16, "co", 1, 1, 1, 49)
+		hudText(font, "10x", 603, 30, 16, "co", 1, 1, 1, 36)
+	end
+	hudText(font, liveLabel, replay and 673 or 542, 30, 16, "co", 1, 1, 1, 44)
+	local caption = title
+	if replay and (tab.fast or (detail.disk and detail.disk.loaded > 0)) then
+		caption = liveLabel .. " " .. clockText(Spring.GetGameFrame())
+	end
+	hudText(font, caption, trackLeft, 42, 16, "o", 1, 1, 1, 155)
 	hudText(font, clockText(frame) .. "  /  " .. clockText(last), trackRight, 42, 15, "ro", 1, 1, 1, 170)
 	if font then
 		font:End()
@@ -5642,7 +5673,7 @@ local function drawTab(hovered, pressed)
 	end
 	local x, y = (tab.left + tab.right) / 2, (tab.bottom + tab.top) / 2
 	local iconScale = replay and math.min((tab.right - tab.left) / 36, (tab.top - tab.bottom) / 28) or scale * 0.8
-	gl.Color(0.35, 0.92, 0.83, 1)
+	gl.Color(1, 1, 1, 1)
 	gl.PushMatrix()
 	gl.Translate(x, y, 0)
 	gl.Scale(iconScale, iconScale, 1)
@@ -5705,9 +5736,11 @@ function widget:MousePress(x, y, button)
 	elseif item == "back" then
 		audio.pause()
 		rate = -1
-	elseif item == "play" then
+	elseif item == "fast" or item == "stopFast" then
+		tab.fastForward()
+	elseif item == "play" or item == "slow" then
 		audio.resume()
-		rate = 1
+		rate = item == "slow" and 0.5 or 1
 	elseif item == "pause" then
 		audio.pause()
 		rate = 0
@@ -5722,9 +5755,6 @@ function widget:MouseMove(x)
 end
 
 function widget:MouseRelease()
-	if dragging and replay and detail.disk then
-		tab.live = Spring.GetGameFrame()
-	end
 	dragging = false
 	return true
 end

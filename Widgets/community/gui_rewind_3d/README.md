@@ -23,9 +23,11 @@ With full shadows enabled, the viewer estimates terrain shadows from the cached 
 
 ## Jump ahead in a saved replay
 
-With 3D Rewind 0.15.0 bundled in BAR Replay Launcher, the first viewing saves completed sections as you play. Open the same replay again, wait for the map and PIP history to initialize, then click **◀◀** and drag to any saved time. **CACHE** shows the available timeline. Hover over it for the saved duration. The green marker shows where **LIVE** will take you.
+With 3D Rewind 0.16.0 bundled in BAR Replay Launcher, the first viewing saves completed sections as you play. Open the same replay again, wait for the map and PIP history to initialize, then click **◀◀** and drag to any saved time. Hover over the timeline for the saved duration. The amber marker shows where **LIVE** will take you.
 
-The camera moves freely in the saved scene. Recoil still simulates the replay from the start. When you seek ahead, a running replay below 10× temporarily speeds up to 10×. Returning to LIVE or catching up restores the previous speed unless you changed it. A paused replay stays paused. The minimap cannot show future positions. Chat and voice announcements are session-only. Types that have no live model yet can use a static pose.
+Seeking leaves the simulation speed unchanged. Use **0.5x** to watch the 3D preview at half speed or **▶** for normal speed. Click **▶▶ 10x** beside LIVE to run the underlying replay at 10×, even from pause. The replay keeps advancing while you pause, reverse or scrub the preview. Click **▶▶ 10x** again, **LIVE** or **Esc** to restore the previous speed and pause state. A manual speed change in BAR takes precedence.
+
+The camera moves freely in the saved scene. Recoil still simulates the replay from the start. The minimap cannot show future positions. Chat and voice announcements are session-only. Types that have no live model yet can use a static pose.
 
 The launcher supplies a private working file and a key for the replay, engine, map, game and file format. These files are optional. A standalone installation or live spectator session keeps the usual in-memory history. With a writable cache, full-rate samples stay in memory for one minute. Completed older sections supply two poses per second, finer combat and construction samples, and the corresponding PIP history on demand. The viewer keeps the index, feature changes and a small window of decoded details in memory. Only completed sections can be reused after a restart.
 
