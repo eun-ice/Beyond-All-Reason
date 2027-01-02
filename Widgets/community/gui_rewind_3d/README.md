@@ -14,6 +14,8 @@ Rewatch a fight from any angle while spectating a match or watching a Beyond All
 
 The preview opens paused, up to ten seconds back. The match or replay continues independently.
 
+![3D Rewind speed menu with Reverse enabled and −0.5× selected](rewind-speed.png)
+
 | Control | Action |
 | --- | --- |
 | Timeline | Drag to a moment in the available history. |
