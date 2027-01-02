@@ -33,6 +33,10 @@ Unit animations, nano emissions, EMP and shield charge are recorded for up to fi
 
 Aircraft use recorded altitude and orientation at two samples per second, with interpolation for takeoff, turns and landing. The first 512 aircraft in the PIP list can use this detail. Other aircraft fall back to their nominal flying height. Up to 128 units per sample get finer health and progress values, with construction first. Older, thinned samples use PIP's original values.
 
+Queued buildings appear as translucent previews until construction occupies the site. The viewer estimates time remaining from the preceding second of detailed progress samples. When that history is missing, the estimate disappears.
+
+Wind turbines share one reference pose per type. Each rotor spins according to the viewed time, with an approximate speed and phase. Horizontal turbines follow the recorded wind direction. The animation follows playback speed, pauses and reverses with the timeline. Commander awards hidden by default are omitted because piece transforms do not encode visibility.
+
 ### Memory and detail
 
 The widget packs builder emissions into 32-bit floats. It keeps up to 10 samples per second for nearby poses, emissions, shield charge and EMP. When memory use rises, it discards intermediate samples starting at the oldest end of the five-minute window. Playback interpolates poses and reconstructs particle streams between retained samples. PIP positions and the shared timeline are unchanged.
@@ -47,6 +51,8 @@ These are soft thresholds. The estimate counts repeated poses conservatively. Th
 In a local 8v8 Esker Creek replay at minute 20 (about 2,320 units), estimated retained data for poses, motion, nano emissions, shield charge and EMP fell from about 159 MiB in 0.9.0 to 60 MiB in 0.10.0. These estimates count Lua table capacity and distinct packed strings. They exclude PIP, HUD, audio, models and graphics memory. The engine reported 391 and 377 MiB across all Lua states at that instant. Allocation and garbage collection timing affect these readings.
 
 Version 0.11.0 adds at most 4.69 MiB of packed flight samples and 2.93 MiB of packed health and progress samples over five minutes, before Lua overhead. The electrical effect and map edge add no history samples.
+
+Version 0.12.0 checks the first six commands of each non-factory builder twice per second and keeps at most 64 building previews per sample. Five packed 16-bit fields per preview take at most 375 KiB over five minutes before Lua overhead. All turbines share one wind bearing per half-second sample. Rotor animation needs no per-turbine pose history.
 
 ## Manual installation
 

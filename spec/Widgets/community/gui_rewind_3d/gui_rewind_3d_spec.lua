@@ -121,6 +121,10 @@ local function setupViewer(recording, prepare)
 			GetConfigFloat = function(_, default)
 				return default
 			end,
+			GetGameState = noop,
+			GetWind = function()
+				return 1, 0, 0
+			end,
 			GetCameraState = function()
 				return { name = "free" }
 			end,
@@ -1603,6 +1607,40 @@ describe("3D Rewind", function()
 		assert.is_false(widget:IsAbove(814, 54))
 	end)
 
+	it("animates distant wind rotors from one shared pose and the viewed frame", function()
+		local widget, state, _, env = setupAnimation()
+		local def = env.UnitDefs[1]
+		def.canAttack, def.windGenerator = false, 20
+		state.heading = 0
+		env.Spring.GetWind = function()
+			assert.is_false(state.dead == true)
+			return 1, 0, 0, 1
+		end
+		env.Spring.GetUnitPieceList = function()
+			return { "base", "pivot", "fan", "cradle" }
+		end
+		env.Spring.GetCameraPosition = function()
+			return 3000, 500, 3000
+		end
+		widget:GameFrame(900)
+		state.time = 915
+		widget:GameFrame(915)
+		assert.equal(3, state.reads)
+		state.dead = true
+		widget:DrawPreDecals()
+		local start = state.lists[3][2] ---@type number
+		assert.near(0, state.lists[3][11] or 1, 0.001)
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.25)
+		widget:DrawPreDecals()
+		assert.is_true(math.abs(state.lists[3][2] - start) > 0.01)
+		widget:MousePress(366, 48, 1)
+		widget:Update(0.25)
+		widget:DrawPreDecals()
+		assert.near(start, state.lists[3][2] or 0, 0.0001)
+		assert.equal(3, state.reads)
+	end)
+
 	it("samples solar and switchable doors off camera and interpolates after the unit disappears", function()
 		for _, flag in ipairs({ "solar", "onOffable", "isFactory", "armoredMultiple" }) do
 			local widget, state, _, env = setupAnimation()
@@ -1622,6 +1660,125 @@ describe("3D Rewind", function()
 			widget:DrawPreDecals()
 			assert.near(7.5, state.lists[1][13], 1e-6)
 		end
+	end)
+
+	it("draws the ground contact plate under a historical building from the shared BAR atlas", function()
+		local widget, state, graphics, env = setupAnimation()
+		local bound, corners = false, {}
+		env.UnitDefs[1].customParams = {
+			buildinggrounddecaltype = "decals/test.dds",
+			buildinggrounddecalsizex = "8",
+			buildinggrounddecalsizey = "6",
+		}
+		env.VFS.Include = function(path)
+			assert.equal("unittextures/decals/unitaoplates_atlas.lua", path)
+			return { atlasimage = "plates", ["unittextures/decals/test.dds"] = { 0, 1, 0, 1 } }
+		end
+		graphics.Texture = function(_, tex)
+			bound = tex == "plates"
+			return bound
+		end
+		graphics.Vertex = function(x, y, z)
+			if bound then
+				corners[#corners + 1] = { x, z }
+			end
+		end
+		widget:GameFrame(900)
+		state.dead = true
+		widget:DrawPreDecals()
+		assert.same({ { -64, -48 }, { 64, -48 }, { 64, 48 }, { -64, 48 } }, corners)
+	end)
+
+	it("does not equip every commander with the optional crown and medal meshes", function()
+		local widget, state, _, env = setupAnimation()
+		env.UnitDefs[1].customParams.iscommander = "1"
+		env.Spring.GetUnitPieceList = function()
+			return { "torso", "aim", "crown", "medalgold", "medalsilver", "medalbronze" }
+		end
+		widget:GameFrame(900)
+		widget:DrawPreDecals()
+		assert.is_table(state.lists[1])
+		assert.is_nil(state.lists[3])
+		assert.is_nil(state.lists[4])
+	end)
+
+	it("shows a queued building once and omits the occupied site, even after its builder dies", function()
+		local widget, state, graphics, env = setupAnimation()
+		env.UnitDefs[1].buildSpeed = 100
+		env.Spring.GetUnitIsBuilding = noop
+		env.Spring.GetUnitTeam = function()
+			return 3
+		end
+		env.Spring.GetUnitCurrentCommand = function(_, i)
+			assert.is_false(state.dead == true)
+			if i <= 3 then
+				return -1, 0, i, i == 1 and 50 or 120, 0, 80, 2
+			end
+		end
+		local drawn = {}
+		graphics.UnitShape = function(id, team)
+			drawn[#drawn + 1] = { id, team }
+		end
+		widget:GameFrame(900)
+		state.dead = true
+		widget:DrawPreDecals()
+		assert.same({ { 1, 3 } }, drawn)
+	end)
+
+	it("reserves the health row and derives the ETA from past progress when rewinding", function()
+		local widget, state, graphics, env = setupAnimation()
+		local store = state.view.store
+		store.opts, store.tBld, store.tHp = { hpStates = 16 }, { [12] = 7 }, {}
+		local progress, row, text = 0.4, 0, ""
+		env.Spring.GetUnitHealth = function()
+			assert.is_false(state.dead == true)
+			return progress * 100, 100, 0, 0, progress
+		end
+		graphics.MultiTexCoord = function(idx, _, h, _, y)
+			if idx == 0 and h > 0 then
+				row = y / h
+			end
+		end
+		env.Spring.WorldToScreenCoords = function()
+			return 500, 400, 0.5
+		end
+		env.WG.healthbars = {
+			getBuildBarLayout = function()
+				error("must not read live bar positions")
+			end,
+		}
+		env.Spring.GetCameraVectors = function()
+			return { up = { 0, 1, 0 } }
+		end
+		local font = {
+			Begin = noop,
+			End = noop,
+			Print = function(_, value, _, y, size)
+				if value:find("ui.buildEstimate.time", 1, true) then
+					text = value
+					assert.near(400 - size - 6, y, 0.01)
+				end
+			end,
+		}
+		env.WG.fonts = {
+			getFont = function()
+				return font
+			end,
+		}
+		widget:GameFrame(870)
+		progress = 0.49
+		widget:GameFrame(900)
+		state.dead = true
+		widget:DrawPreDecals()
+		assert.near(-1.15, row, 0.001)
+		widget:DrawScreen()
+		assert.matches("00:05", text)
+		text = ""
+		widget:MousePress(366, 48, 1)
+		widget:Update(1)
+		widget:DrawPreDecals()
+		widget:DrawScreen()
+		assert.equal("", text)
 	end)
 
 	it("refines PIP health and construction levels without querying a live unit when seeking", function()
@@ -1655,7 +1812,7 @@ describe("3D Rewind", function()
 		env.Spring.GetUnitIsStunned = function()
 			return true, damage >= 100
 		end
-		gl.MultiTexCoord = function(idx, _, time)
+		gl.MultiTexCoord = function(idx, _, time, _, _)
 			if idx == 2 and time > 0 then
 				seconds = time
 			end

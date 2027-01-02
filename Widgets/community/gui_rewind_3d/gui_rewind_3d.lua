@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.11.0",
+		version = "0.12.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -978,6 +978,7 @@ local function createEffectShader()
 		fragment = [[
 			#version 150 compatibility
 			uniform sampler2D image;
+			uniform int paused;
 			uniform float strength; // -1 / (8 - 3 * sharpness), as in BAR's Contrast Adaptive Sharpen
 			uniform ivec2 offset; // viewport origin in window pixels
 			out vec4 color;
@@ -994,7 +995,16 @@ local function createEffectShader()
 				vec3 low = min(c, min(min(n, s), min(e, w)));
 				vec3 high = max(c, max(max(n, s), max(e, w)));
 				vec3 weight = sqrt(clamp(min(low, 1.0 - high) / max(high, vec3(0.001)), 0.0, 1.0)) * strength;
-				color = vec4(clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0), 1.0);
+				vec3 rgb = clamp((c + (n + s + e + w) * weight) / (1.0 + 4.0 * weight), 0.0, 1.0);
+				// gui_pausescreen normally grades the world before the HUD is drawn.
+				if (paused == 1) {
+					float light = sqrt(dot(rgb * rgb, vec3(0.299, 0.587, 0.114))) * 1.315;
+					float level = light < 0.5 ? (light < 0.2 ? 0.22 : (light < 0.35 ? 0.32 : 0.55)) : (light < 0.75 ? 0.7 : 0.82);
+					vec2 size = vec2(textureSize(image, 0));
+					float v = smoothstep(0.3, 1.0, length(vec2(p) * 2.0 - size) / length(size));
+					rgb = mix(rgb, vec3(light * 0.9 * level * (1.0 - 0.35 * v)), 0.25 + 0.2 * v);
+				}
+				color = vec4(rgb, 1.0);
 			}
 		]],
 		uniformInt = { image = 0 },
@@ -1003,6 +1013,7 @@ local function createEffectShader()
 		Spring.Echo(gl.GetShaderLog())
 		sharpenShader = nil
 	else
+		uniforms.paused = gl.GetUniformLocation(sharpenShader, "paused")
 		uniforms.strength = gl.GetUniformLocation(sharpenShader, "strength")
 		uniforms.offset = gl.GetUniformLocation(sharpenShader, "offset")
 	end
@@ -1020,6 +1031,7 @@ local function createEffectShader()
 				float radius = gl_MultiTexCoord0.z;
 				if (age < 0.0) {
 					vec2 dir = (gl_ModelViewMatrix * vec4(gl_MultiTexCoord1.xyz, 0.0)).xy;
+					if (age == -3.0) radius *= 0.15 + 0.85 * uv.x;
 					point.xy += vec2(-dir.y, dir.x) * (radius * uv.y / max(0.01, length(dir)));
 				} else {
 					point.xy += uv * radius;
@@ -1035,10 +1047,20 @@ local function createEffectShader()
 			out vec4 color;
 			void main() {
 				if (age < 0.0) {
+					if (age == -3.0) {
+						float glow = 0.42 * exp(-3.0 * uv.y * uv.y) * (1.0 - uv.x);
+						color = vec4(tint.rgb * glow, 0.0);
+						return;
+					}
 					float core = exp(-85.0 * uv.y * uv.y);
 					float halo = exp(-5.0 * uv.y * uv.y);
 					float fade = age < -1.0 ? 0.12 + 0.88 * uv.x * uv.x : 1.0;
 					color = vec4((vec3(core) + tint.rgb * halo) * tint.a * fade, 0.0);
+					return;
+				}
+				if (age > 16.0) {
+					float r = dot(uv, uv);
+					color = vec4(tint.rgb * (0.32 * exp(-5.0 * r) + 0.94 * exp(-68.0 * r)) * tint.a, 0.0);
 					return;
 				}
 				if (age > 1.0) {
@@ -1056,7 +1078,7 @@ local function createEffectShader()
 					if (entry < min(min(far.x, far.y), far.z)) {
 						vec3 face = abs(p + ray * entry);
 						float edge = max(max(min(face.x, face.y), min(face.y, face.z)), min(face.z, face.x));
-						light += tint.rgb * (0.18 + 0.33 * face.z) + 0.8 * smoothstep(0.63, 0.94, edge);
+						light += tint.rgb * (0.12 + 0.25 * face.z) + 0.7 * smoothstep(0.78, 0.97, edge);
 						glow += 0.38;
 					}
 					color = vec4(light * tint.a, glow * tint.a);
@@ -1278,7 +1300,7 @@ local function createStatusShader()
 						color = tile(vec2(1.0, row), vec2(1.0 - x, uv.y));
 					} else {
 						x -= hp ? 0.0 : 1.0;
-						float value = stun ? glyph.y : floor(level * 100.0 + 0.001);
+						float value = stun ? glyph.y : min(99.0, floor(level * 100.0 + 0.5));
 						float digit = stun ? 14.0 : 11.0;
 						if (x > 1.55) {
 							if (value < 10.0 || x > 2.5) discard;
@@ -1364,6 +1386,7 @@ local function createShader()
 					vec2 slope = sun.xz / max(sun.y, 0.25);
 					vec2 pos = world.xz - slope * max(0.0, world.y - ground(world.xz));
 					pos = world.xz - slope * max(0.0, world.y - ground(pos));
+					relative = vec3(pos.x, 0.0, pos.y);
 					gl_Position = viewProj * vec4(pos.x, ground(pos) + 0.6, pos.y, 1.0);
 					return;
 				}
@@ -1388,7 +1411,8 @@ local function createShader()
 		]],
 		fragment = [[
 			#version 150 compatibility
-			uniform sampler2D diffuse, material, normalMap, mask;
+			uniform sampler2D diffuse, material, normalMap, mask, terrain;
+			uniform float hasTerrain;
 			uniform samplerCube environment;
 			uniform vec4 team; // w is 1 for units, 0 for scenery and -1 for rocks
 			uniform vec3 sun, ambient, sunlight, specular;
@@ -1503,13 +1527,13 @@ local function createShader()
 				float wire = max(0.0, 1.0 - min(cell.x, min(cell.y, cell.z)));
 				wire *= smoothstep(-0.5, 1.0, 1.0 / dot(pixel, vec3(1.0))) * fade;
 				if (h > levels.w) {
-					lit = energy * (0.3 + 0.7 * smoothstep(-1.0, 1.0, dot(normalize(normal), sun)));
+					lit = energy * (0.5 + 0.7 * smoothstep(-1.0, 1.0, dot(normalize(normal), sun)));
 				} else if (h > levels.z) {
 					lit = energy * max(0.3, dot(n, sun));
 				} else if (h > levels.y) {
 					lit = mix(lit, energy, smoothstep(levels.y, levels.z, h));
 				}
-				return mix(lit, energy, wire) + bands * fade + energy * wire * pulse;
+				return mix(lit, energy, wire) + bands * fade + energy * wire * pulse + 0.08 * energy * fade;
 			}
 
 			void main() {
@@ -1523,7 +1547,13 @@ local function createShader()
 				vec4 extra = texture(material, uv);
 				if (extra.a < 0.5) discard;
 				if (shadowPass > 0.0) {
-					color = vec4(1.0);
+					// A slope already blocking sunlight also occludes the projected shadow.
+					float coverage = 1.0;
+					if (hasTerrain > 0.0) {
+						vec2 pos = (relative.xz / 8.0 + 0.5) / vec2(textureSize(terrain, 0));
+						coverage -= smoothstep(0.0, 0.45, textureLod(terrain, pos, 0.0).g);
+					}
+					color = vec4(coverage);
 					return;
 				}
 
@@ -1536,6 +1566,12 @@ local function createShader()
 
 				vec4 texel = texture(diffuse, uv);
 				float painted = texel.a * max(team.a, 0.0);
+				if (team.a > 1.5) {
+					vec3 preview = mix(texel.rgb, team.rgb, texel.a);
+					float rim = pow(1.0 - abs(dot(n,normalize(toEye))),2.0);
+					color = vec4(mix(preview, team.rgb, 0.42) + rim*0.42,0.08 + rim*0.08);
+					return;
+				}
 				vec3 base = mix(texel.rgb, team.rgb, painted);
 				vec3 eye = normalize(toEye);
 				float nearby = 1.0 - smoothstep(900.0, 3500.0, length(toEye));
@@ -1548,11 +1584,13 @@ local function createShader()
 				}
 				// Scenery has no vertex AO encoded in its UVs.
 				float ao = mix(1.0, occlusion, max(team.a, 0.0));
-				vec3 rgb = illuminate(base, surface, n, eye, ao) * (1.0 - terrainShade);
+				// Emissive panels keep glowing in terrain shadow.
+				vec3 rgb = illuminate(base, surface, n, eye, ao) * (1.0 - terrainShade * (1.0 - surface.r) * 0.94);
+				if (team.a > 0.0) rgb += base * surface.r * 0.42;
 				if (team.w < 0.0) {
 					// Preserve the map's ore colour while keeping the shaded facets dark.
 					float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-					rgb = mix(rgb, vec3(luma), 0.32) * (0.29 + 0.55 * max(0.0, dot(n, sun)));
+					rgb = mix(rgb, vec3(luma), 0.15) * (0.24 + 0.67 * max(0.0, dot(n, sun)));
 				}
 				if (team.a > 0.0) {
 					if (condition.x < 1.0) rgb = nanoframe(rgb, n);
@@ -1668,7 +1706,8 @@ local unpackPose = VFS.UnpackS16 ---@type fun(data: string, start: integer, coun
 
 -- Track the expensive part of the history without walking the ring or forcing a GC.
 -- Charge for hash entries and string headers even when Lua interns repeated poses.
-local detail = { values = {}, bytes = 0.0, coarse = 0.0, sparse = 0.0, level = 0, decoded = {}, streams = {} }
+local detail =
+	{ earlier = {}, values = {}, bytes = 0.0, coarse = 0.0, sparse = 0.0, level = 0, decoded = {}, streams = {} }
 
 function detail.remove(slot)
 	local old = samples[slot]
@@ -1740,10 +1779,11 @@ local function clearPoses()
 	samples, candidates, births, generators = {}, {}, {}, {}
 	builders, switchable, empWatch = {}, {}, {}
 	poseStore, lastSample = nil, -1
-	detail.lastVitals, detail.data, detail.indices = nil, nil, nil
+	detail.lastVitals, detail.data, detail.indices, detail.earlier = nil, nil, nil, {}
 	detail.bytes, detail.coarse, detail.sparse, detail.level, detail.decoded = 0, 0, 0, 0, {}
 	motion.from, motion.to = { heading = {}, aim = {}, plane = {} }, { heading = {}, aim = {}, plane = {} }
 	motion.ticks, motion.anchors = {}, {}
+	motion.pending, motion.occupied = nil, nil
 end
 
 local function deletePieces(lists)
@@ -1784,6 +1824,7 @@ local function cacheModel(id, defID)
 		return
 	end
 	local aimName = aimPieceName(defID, names)
+	local def = UnitDefs[defID] ---@type RewindUnitDef
 	local pieces, lists, parents, slots = {}, {}, {}, {}
 	local drawn = 0
 	for i = 1, #names do
@@ -1793,7 +1834,10 @@ local function cacheModel(id, defID)
 		end
 		local name = names[i]:lower()
 		parents[name] = info.parent and info.parent:lower()
-		local empty = info.isEmpty or info.empty
+		-- COB hides the baked awards by default. Piece matrices have no visibility bit.
+		local award = def.customParams.iscommander
+			and (name == "crown" or name == "medalgold" or name == "medalsilver" or name == "medalbronze")
+		local empty = info.isEmpty or info.empty or award
 		-- An empty aiming pivot is still recorded: the pieces it carries turn around it.
 		if not empty or name == aimName then
 			pieces[#pieces + 1] = i
@@ -1823,6 +1867,17 @@ local function cacheModel(id, defID)
 	end
 	listCount = listCount + drawn
 	local model = { pieces = pieces, lists = lists, buffer = {} }
+	if (def.windGenerator or 0) > 0 then
+		model.rotor = slots.blades or slots.fan
+		model.vertical = def.name == "legwin"
+		model.cradle = slots.cradle or slots.turbine
+		model.reverse = slots.blades ~= nil
+		if model.rotor and model.cradle and not model.vertical then
+			model.aim = { root = model.cradle, members = { model.cradle, model.rotor } }
+		end
+	elseif def.customParams.solar and slots.fan and slots.d1 then
+		model.fan, model.door = slots.fan, slots.d1
+	end
 	local root = aimName and slots[aimName]
 	if root then
 		model.aim = { root = root, members = {} }
@@ -1940,18 +1995,18 @@ function detail.recordVitals(tick, store)
 end
 
 ---@return table?, table?
-function detail.readVitals(tick)
+function detail.readVitals(tick, cache)
 	local packed = tick and tick.vitals
 	if packed then
-		if packed ~= detail.lastVitals then
+		if packed ~= cache.lastVitals then
 			local data = unpackPose(packed, 1, -1)
 			local indices = {}
 			for i = 1, #data, 4 do
 				indices[data[i]] = i
 			end
-			detail.lastVitals, detail.data, detail.indices = packed, data, indices
+			cache.lastVitals, cache.data, cache.indices = packed, data, indices
 		end
-		return detail.data, detail.indices
+		return cache.data, cache.indices
 	end
 end
 
@@ -1966,6 +2021,7 @@ local function selectUnits(store)
 	local count = 0
 	-- Each tick retains this ID-to-definition mapping until the next scan.
 	generators, builders, switchable = {}, {}, {}
+	motion.turbines = {}
 	local xs, zs = store.tPrevX or store.tX, store.tPrevZ or store.tZ
 	for i = 1, store.liveCount do
 		local id = store.liveList[i]
@@ -1984,10 +2040,15 @@ local function selectUnits(store)
 				empWatch[id] = defID
 			end
 		end
-		if def and motion.hasDoors(def) then
+		if def and (def.windGenerator or 0) <= 0 and motion.hasDoors(def) then
 			switchable[id] = defID
 		end
-		if x and z and def and not def.canFly and (def.speed > 0 or def.canAttack) and models[defID] ~= false then
+		if def and (def.windGenerator or 0) > 0 then
+			local model = models[defID] ---@type {rest:string?}|false|nil
+			if model == nil or (model and not model.rest) then
+				motion.turbines[defID] = id
+			end
+		elseif x and z and def and not def.canFly and (def.speed > 0 or def.canAttack) and models[defID] ~= false then
 			count = count + 1
 			local entry = candidates[count] or {}
 			---@cast entry RewindCandidate
@@ -2098,6 +2159,40 @@ function motion.recordFlight(n, id, defID)
 	return n + 8
 end
 
+-- Retain a small queue snapshot with the half-second motion samples.
+-- Coordinates are on the build grid. No reference to the live builder is needed on playback.
+function motion.plans()
+	local read = Spring.GetUnitCurrentCommand
+	if not read then
+		return
+	end
+	local plans, n = {}, 0
+	for id, defID in pairs(builders) do
+		local def = UnitDefs[defID] ---@type RewindUnitDef?
+		if def and not def.isFactory then
+			for i = 1, 6 do
+				local cmd, _, _, x, _, z, facing = read(id, i)
+				if not cmd then
+					break
+				end
+				if cmd < 0 and x and z and x >= 0 and z >= 0 and x < 32768 and z < 32768 then
+					local target = UnitDefs[-cmd] ---@type RewindUnitDef?
+					local team = Spring.GetUnitTeam(id)
+					if target and target.isBuilding and team then
+						plans[n + 1], plans[n + 2], plans[n + 3], plans[n + 4], plans[n + 5] =
+							-cmd, team, x, z, facing or 0
+						n = n + 5
+						if n >= 64 * 5 then
+							return packPose(plans)
+						end
+					end
+				end
+			end
+		end
+	end
+	return n > 0 and packPose(plans) or nil
+end
+
 function motion.record(store, f)
 	local getHeading, getTarget, getPosition = Spring.GetUnitHeading, Spring.GetUnitWeaponTarget, Spring.GetUnitPosition
 	local headings, aims, anchors, weapons = motion.headings, motion.aims, motion.anchors, motion.weapons
@@ -2147,11 +2242,16 @@ function motion.record(store, f)
 			end
 		end
 	end
+	-- One wind bearing for the whole map, independent of the number of turbines.
+	local windX, _, windZ = Spring.GetWind()
+	local wind = math.deg(math.atan2(windX, windZ))
 	motion.ticks[(f / motion.step) % motion.slots] = {
+		wind = wind,
 		frame = f,
 		headings = motion.pack(headings, headingCount),
 		aims = motion.pack(aims, aimCount),
 		flights = motion.pack(motion.flights, flightCount),
+		plans = motion.plans(),
 	}
 end
 
@@ -2321,6 +2421,25 @@ function widget:GameFrame(f)
 			end
 		end
 	end
+	-- Wind farms share one reference pose per model. No turbine samples in the ring.
+	for defID, id in pairs(motion.turbines) do
+		if compiled >= 2 then
+			break
+		end
+		if Spring.GetUnitDefID(id) == defID then
+			local model = models[defID]
+			if model == nil then
+				model = cacheModel(id, defID)
+				compiled = compiled + 1
+			end
+			if model then
+				model.rest = recordPose(id, defID, model)
+			end
+			if not model or model.rest then
+				motion.turbines[defID] = nil
+			end
+		end
+	end
 	-- Keep doors and pop-up weapons beyond the nearby pose budget, at the heading cadence.
 	if f % motion.step == 0 then
 		for id, defID in pairs(switchable) do
@@ -2396,6 +2515,13 @@ local function drawNano(base)
 					and isSphereInView(x + dx / 2, y + dy / 2, z + dz / 2, distance / 2 + spread)
 				then
 					local r, g, b = Spring.GetTeamColor(streams[i + 6])
+					if f == base then
+						gl.Color(r, g, b, 1)
+						streak(x, y, z, x + dx, y + dy, z + dz, spread * 2.4, -3)
+						impact(x, y, z, 35, 20)
+						gl.Color(r, g, b, 0.65)
+						impact(x + dx, y + dy, z + dz, spread * 1.65, 20)
+					end
 					local seed = streams[i + 7] * 0.618034 + f * 0.754878
 					for j = 0, 3 do
 						local t = (age - j * poseStep / 4) / duration
@@ -2406,7 +2532,7 @@ local function drawNano(base)
 							local py = y + dy * t + ((a * 5.73) % 1 - 0.5) * radius
 							local pz = z + dz * t + ((a * 7.17) % 1 - 0.5) * radius * 2
 							gl.Color(r, g, b, math.min(1, 10 * (1 - t)))
-							impact(px, py, pz, 3.15 + 2.7 * (a % 1), 2 + 6.28 * (a % 1) + age * 0.09)
+							impact(px, py, pz, 2.45 + 2.05 * (a % 1), 2 + 6.28 * (a % 1) + age * 0.09)
 							budget = budget - 1
 							if budget <= 0 then
 								return
@@ -2523,6 +2649,7 @@ function motion.at(slot, f)
 	end
 	if slot.tick ~= tick then
 		slot.tick = tick
+		slot.plans = tick and tick.plans and unpackPose(tick.plans, 1, -1)
 		for id in pairs(slot.plane) do
 			slot.plane[id] = nil
 		end
@@ -2607,10 +2734,21 @@ function motion.follow(state, id, x, z)
 	return track
 end
 
+-- Rotate around the local spindle without moving its pivot. Evaluate from
+-- the playhead so pausing, seeking and reverse playback need no mutable phase.
+function motion.spin(matrix, axis, angle)
+	local c, s = math.cos(angle), math.sin(angle)
+	for k = 1, 3 do
+		local x, y = matrix[k], matrix[k + axis]
+		matrix[k], matrix[k + axis] = c * x + s * y, c * y - s * x
+	end
+end
+
 -- Stand in for a missing pose: the learned stance, blended into the walk cycle by speed,
 -- with the aiming pieces turned to the sampled target or back to straight ahead.
 ---@param unit RewindModel
-local function applyClip(unit, id)
+---@param wind number?
+local function applyClip(unit, id, wind)
 	local model = models[unit.defID]
 	local walk = model and model.walk or nil
 	if not model or not (model.rest or walk) then
@@ -2645,8 +2783,22 @@ local function applyClip(unit, id)
 			pieceMatrix(m, rest, motion.scratch, n, gait)
 		end
 	end
+	if model.rotor and unit.build >= 1 and (unit.emp or 0) >= 0 then
+		local phase = frame * (2 * math.pi / (fps * 4)) + unit.seed * 2 * math.pi
+		if model.vertical then
+			motion.spin(matrices[model.rotor], 8, -phase)
+			if model.cradle then
+				motion.spin(matrices[model.cradle], 8, phase * 0.2)
+			end
+		else
+			motion.spin(matrices[model.rotor], 4, model.reverse and -phase or phase)
+			if wind then
+				unit.aim = wind - unit.angle + (model.reverse and 0 or 180)
+			end
+		end
+	end
 	local aim = model.aim
-	if aim then
+	if aim and (not model.rotor or (wind and unit.build >= 1)) then
 		local root = matrices[aim.root]
 		local turn = math.rad((unit.aim - math.deg(math.atan2(root[9], root[11])) + 180) % 360 - 180)
 		if math.abs(turn) > 0.01 then
@@ -2691,14 +2843,14 @@ local function createGroundShader()
 				vec2 stepUV = ray.xz / (8.0 * vec2(textureSize(imageTex, 0)));
 				float shade = 0.0;
 				float distance = 8.0;
-				for (int i = 0; i < 40; ++i) {
+				for (int i = 0; i < 48; ++i) {
 					vec2 pos = uv + stepUV * distance;
 					if (any(lessThan(pos, vec2(0.0))) || any(greaterThan(pos, vec2(1.0)))) break;
 					float occluder = textureLod(imageTex, pos, 0.0).r;
 					float excess = occluder - (height + ray.y * distance);
-					shade = max(shade, smoothstep(1.0, 4.0 + distance * 0.02, excess));
+					shade = max(shade, smoothstep(0.3, 1.6 + distance * 0.004, excess));
 					if (shade >= 1.0) break;
-					distance = distance * 1.06 + 8.0;
+					distance = distance * 1.045 + 8.0;
 				}
 				return shade * sunlight.w;
 			}
@@ -2952,6 +3104,8 @@ local function drawFeatures(group)
 end
 
 ---@class (private) RewindUnitDef
+---@field name string?
+---@field windGenerator number?
 ---@field extractsMetal number?
 ---@field needGeo boolean?
 ---@field speed number
@@ -2998,6 +3152,10 @@ end
 ---@field distanceSq number
 ---@field health number
 ---@field build number
+---@field eta number?
+---@field barOffset number?
+---@field barDrop number
+---@field barStep number
 ---@field flash number
 ---@field flying boolean
 ---@field rotation Matrix4x4?
@@ -3271,6 +3429,77 @@ local function makeRing(geo)
 	end
 end
 
+-- Reuse the static atlas already loaded by Ground AO Plates GL4. Only the
+-- recorded footprint and heading change, so plates need no history storage.
+function spots.plate(defID)
+	spots.plates = spots.plates or {}
+	local cached = spots.plates[defID]
+	if cached ~= nil then
+		return cached
+	end
+	spots.plates[defID] = false
+	local def = UnitDefs[defID] ---@type RewindUnitDef
+	local cp = def.customParams
+	local path = cp.buildinggrounddecaltype
+	local x, z = tonumber(cp.buildinggrounddecalsizex), tonumber(cp.buildinggrounddecalsizey)
+	if not path or not x or not z or cp.usebuildinggrounddecal == "0" then
+		return
+	end
+	if spots.atlas == nil then
+		local ok, atlas = pcall(VFS.Include, "unittextures/decals/unitaoplates_atlas.lua", widget, VFS.ZIP)
+		spots.atlas = ok and atlas or false
+	end
+	local uv = spots.atlas and spots.atlas["unittextures/" .. path:lower()]
+	if uv then
+		local plate = { x = x * 8, z = z * 8, alpha = tonumber(cp.buildinggrounddecalalpha) or 1, uv = uv }
+		spots.plates[defID] = plate
+		return plate
+	end
+end
+
+function spots.plateQuad(plate)
+	local x, z, uv = plate.x, plate.z, plate.uv
+	gl.TexCoord(uv[1], 1 - uv[3])
+	gl.Vertex(-x, 0, -z)
+	gl.TexCoord(uv[2], 1 - uv[3])
+	gl.Vertex(x, 0, -z)
+	gl.TexCoord(uv[2], 1 - uv[4])
+	gl.Vertex(x, 0, z)
+	gl.TexCoord(uv[1], 1 - uv[4])
+	gl.Vertex(-x, 0, z)
+end
+
+function spots.drawPlates(count)
+	local bound = false
+	for i = 1, count do
+		local unit = visibleUnits[i]
+		---@cast unit -nil
+		local plate = unit.anchor and unit.distanceSq < 3800 ^ 2 and spots.plate(unit.defID)
+		if plate then
+			if not bound then
+				if not gl.Texture(0, spots.atlas.atlasimage) then
+					return
+				end
+				bound = true
+				gl.DepthTest(GL.LEQUAL)
+				gl.DepthMask(false)
+				gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
+				gl.Culling(false)
+			end
+			gl.PushMatrix()
+			gl.Translate(unit.x, unit.y + 1, unit.z)
+			gl.Rotate(unit.angle, 0, 1, 0)
+			gl.Color(1, 1, 1, plate.alpha * unit.build)
+			gl.BeginEnd(GL.QUADS, spots.plateQuad, plate)
+			gl.PopMatrix()
+		end
+	end
+	if bound then
+		gl.Color(1, 1, 1, 1)
+		gl.Texture(0, false)
+	end
+end
+
 local function drawSpots()
 	if #spots.list == 0 then
 		return
@@ -3323,7 +3552,9 @@ local function collectUnits(state)
 	prepareIcons()
 	local tick = poseStore == state.store and sampleAt(frame - frame % detail.step(frame))
 	-- A sparse sample can predate a hit or completion that PIP already knows about.
-	local vitals, indices = detail.readVitals(detail.step(frame) == poseStep and tick)
+	local vitals, indices = detail.readVitals(detail.step(frame) == poseStep and tick, detail)
+	-- Match BuildETA using the preceding second, never progress from after the viewed frame.
+	local previous, prior = detail.readVitals(vitals and sampleAt(tick.frame - fps), detail.earlier)
 	local base = math.floor(frame / motion.step) * motion.step
 	local from, to
 	if poseStore == state.store then
@@ -3332,6 +3563,12 @@ local function collectUnits(state)
 		end
 		from, to = motion.at(motion.from, base), motion.at(motion.to, base + motion.step)
 	end
+	local wind = from and from.tick.wind ---@type number?
+	if wind and to and to.tick.wind then
+		wind = wind + ((to.tick.wind - wind + 180) % 360 - 180) * ((frame - base) / motion.step)
+	end
+	motion.pending = from and from.plans
+	motion.occupied = motion.pending and {} or nil
 	shieldCount = 0
 	local count, castShadows = 0, false ---@type integer, boolean
 	for i = 1, state.outCount do
@@ -3339,6 +3576,9 @@ local function collectUnits(state)
 		local def = UnitDefs[defID] ---@type RewindUnitDef?
 		if def and state.outFlags[i] % (2 * history.F_RADAR) < history.F_RADAR then
 			local x, z = state.outX[i], state.outZ[i]
+			if motion.occupied and def.isBuilding then
+				motion.occupied[math.floor(x + 0.5) * 65536 + math.floor(z + 0.5)] = true
+			end
 			if def.needGeo or (def.extractsMetal or 0) > 0 then
 				occupySpot(x, z, def.needGeo == true)
 			end
@@ -3378,6 +3618,14 @@ local function collectUnits(state)
 				unit.seed = (id * 0.61803398875) % 1
 				unit.health = health
 				unit.build, unit.charge = build, charge
+				unit.eta, unit.barOffset = nil, nil
+				local before = prior and prior[id]
+				if build < 1 and index and previous and before and previous[before + 1] == defID then
+					local rate = build - previous[before + 3] / 32767
+					if rate > 0 and rate <= 0.2 then
+						unit.eta = math.floor((1 - build) / rate + 0.001)
+					end
+				end
 				unit.emp = tick and tick.emp and tick.emp[id] or nil
 				unit.flash = state.flashes and state.flashes[id] or 0
 				local distanceSq = (x - cx) ^ 2 + (y - cy) ^ 2 + (z - cz) ^ 2
@@ -3393,7 +3641,7 @@ local function collectUnits(state)
 						unit.angle = heading or track.heading or 0
 						unit.aim = aim and aim - unit.angle or 0
 						unit.gait = math.min(1, math.max(0, (track.speed - 0.05) * 4))
-						applyClip(unit, id)
+						applyClip(unit, id, wind)
 					end
 					unit.tilt = nil
 					unit.flying = a ~= nil
@@ -3485,6 +3733,66 @@ local function drawModels(count, shadows)
 	end
 end
 
+-- The open collector exposes its luminous hub. Read the recorded door
+-- rotation so a closed, damaged or unfinished collector does not glow.
+function motion.drawHubs(count)
+	for i = 1, count do
+		local unit = visibleUnits[i]
+		---@cast unit -nil
+		local model = unit.lists and models[unit.defID] or nil ---@type {fan: integer?, door: integer}?
+		if model and model.fan and unit.build >= 1 and unit.distanceSq < 2400 ^ 2 then
+			local door = unit.matrices[model.door]
+			local fan = unit.matrices[model.fan]
+			if door and fan then
+				local open = math.max(0, 1 - math.abs(door[6]))
+				if open > 0.05 then
+					local r, g, b = Spring.GetTeamColor(unit.team)
+					gl.Color(r, g, b, open)
+					impact(unit.x, unit.y + fan[14] + 5, unit.z, 24, 20)
+				end
+			end
+		end
+	end
+end
+
+function motion.drawPlans()
+	local plans, taken = motion.pending, motion.occupied
+	if not plans or not taken then
+		return
+	end
+	local cx, cy, cz = Spring.GetCameraPosition()
+	gl.Uniform(uniforms.anchor, 0)
+	gl.Uniform(uniforms.hasNormal, 0)
+	gl.DepthMask(false)
+	gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
+	gl.Culling(GL.BACK)
+	for i = 1, #plans, 5 do
+		local defID, team, x, z = plans[i], plans[i + 1], plans[i + 2], plans[i + 3]
+		local key = x * 65536 + z
+		local def = UnitDefs[defID] ---@type RewindUnitDef?
+		if def and not taken[key] then
+			taken[key] = true
+			local y = getGroundHeight(x, z)
+			if def.floatOnWater then
+				y = math.max(y, 0)
+			end
+			if (x - cx) ^ 2 + (y - cy) ^ 2 + (z - cz) ^ 2 < 3000 ^ 2 and isSphereInView(x, y, z, def.radius) then
+				local r, g, b = Spring.GetTeamColor(team)
+				gl.Uniform(uniforms.team, r, g, b, 2)
+				gl.Uniform(uniforms.origin, x, y, z, def.radius)
+				gl.PushMatrix()
+				gl.Translate(x, y, z)
+				gl.Rotate(plans[i + 4] * 90, 0, 1, 0)
+				gl.UnitShapeTextures(defID, true)
+				gl.UnitShape(defID, team, true)
+				gl.UnitShapeTextures(defID, false)
+				gl.PopMatrix()
+			end
+		end
+	end
+	gl.Culling(false)
+end
+
 local function drawMask(count)
 	gl.Clear(GL.COLOR_BUFFER_BIT, 0, 0, 0, 0)
 	gl.LoadMatrix(groundCamera.view)
@@ -3551,10 +3859,10 @@ local function drawBars(count, baseSize, baseHeight, variable, atlas)
 				local size = baseSize * (variable and barScales[unit.defID] or 1)
 				local h = baseHeight * size
 				local offset = (def.height or unit.height) + 3 + 24 * size
-				local row = 0
+				-- Healthbars GL4 always allocates a health slot, even when it is invisible.
+				local row = 1
 				if hurt then
-					bar(unit.health, 0, fade, size, h, offset, row)
-					row = row + 1
+					bar(unit.health, 0, fade, size, h, offset, 0)
 				end
 				if building then
 					bar(unit.build, 0.5, fade, size, h, offset, row)
@@ -3563,6 +3871,10 @@ local function drawBars(count, baseSize, baseHeight, variable, atlas)
 				if shield then
 					bar(unit.charge, 1, fade, size, h, offset, row)
 					row = row + 1
+				end
+				if building and unit.eta then
+					unit.barOffset, unit.barStep = offset, h * 1.15
+					unit.barDrop = (row - (emp and 0 or 1)) * unit.barStep
 				end
 				if emp then
 					if emp < 0 then
@@ -3620,7 +3932,9 @@ end
 ---@param program integer
 local function drawScene(state, program)
 	local count, castShadows = collectUnits(state)
+	detail.visibleCount = count
 	collectFeatures(state)
+	spots.drawPlates(count)
 	drawSpots()
 	gl.Blending(false)
 	gl.Culling(false)
@@ -3628,8 +3942,9 @@ local function drawScene(state, program)
 	local sx, sy, sz = gl.GetSun()
 	setMatrix(uniforms.viewInv, unpack(groundCamera.inverse))
 	gl.Uniform(uniforms.sun, sx, sy, sz)
+	gl.Uniform(uniforms.hasTerrain, groundHeights and 1 or 0)
 	local unitDensity = gl.GetSun("shadowDensity", "unit") or 0
-	local strength = math.min(0.55, (shadowDensity or unitDensity) * 0.65)
+	local strength = math.min(0.55, (shadowDensity or unitDensity) * 0.70)
 	local shadows = Spring.GetConfigInt("Shadows", 1)
 	if (castShadows or rocks.count + scenery.count > 0) and sy > 0 and strength > 0 and shadows > 0 then
 		setMatrix(uniforms.viewProj, unpack(groundCamera.vp))
@@ -3667,13 +3982,13 @@ local function drawScene(state, program)
 	gl.DepthMask(true)
 	gl.Uniform(uniforms.anchor, 0)
 	gl.Uniform(uniforms.hasNormal, 0)
-	gl.Uniform(uniforms.hasTerrain, groundHeights and 1 or 0)
 	if groundHeights then
 		gl.Texture(4, groundHeights)
 	end
 	drawFeatures(scenery)
 	drawFeatures(rocks)
 	drawModels(count, false)
+	motion.drawPlans()
 	if effectShader then
 		gl.DepthMask(false)
 		gl.Blending(GL.ONE, GL.ONE_MINUS_SRC_ALPHA)
@@ -3681,6 +3996,7 @@ local function drawScene(state, program)
 		gl.BeginEnd(GL.QUADS, drawEffects, state)
 		if poseStore == state.store then
 			gl.BeginEnd(GL.QUADS, drawNano, math.floor(frame / poseStep) * poseStep)
+			gl.BeginEnd(GL.QUADS, motion.drawHubs, count)
 		end
 		gl.MultiTexCoord(1, 0, 0, 0)
 		gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
@@ -3787,7 +4103,7 @@ local function captureHeights(program)
 		local shadows = Spring.GetConfigInt("Shadows", 1)
 		-- Recoil bit 2 disables terrain shadows in fast mode.
 		local density = shadows > 0 and shadows % 4 < 2 and (shadowDensity or 0) or 0
-		gl.Uniform(uniforms.groundLight, sx or 0, sy or 0, sz or 0, math.min(0.65, density * 0.75))
+		gl.Uniform(uniforms.groundLight, sx or 0, sy or 0, sz or 0, math.min(0.65, density * 0.73))
 		gl.UniformInt(uniforms.heightPass, 1)
 		gl.RenderToTexture(target, gl.TexRect, -1, -1, 1, 1, 0, 0, 1, 1)
 		gl.UseShader(0)
@@ -3924,7 +4240,72 @@ function widget:DrawPreDecals()
 	end
 end
 
--- Present after DrawScreenEffects has finished adding live health bars and effects.
+-- Use the same font, distance limits and screen offset as BAR’s BuildETA.
+function detail.drawEstimates()
+	if not (WG.fonts and WG.fonts.getFont and Spring.WorldToScreenCoords) then
+		return
+	end
+	local font ---@type LuaFont?
+	local bars = WG.healthbars
+	local limit = math.max(1000, bars and bars.getLabelDistance and bars.getLabelDistance() or 0)
+	local up
+	for i = 1, detail.visibleCount or 0 do
+		local unit = visibleUnits[i]
+		---@cast unit -nil
+		if unit.eta and unit.distanceSq < limit * limit then
+			local def = UnitDefs[unit.defID] ---@type RewindUnitDef
+			local fade = math.min(1, (limit - math.sqrt(unit.distanceSq)) / (limit - 500))
+			local size = 11 + 33 * fade
+			local x, y, z = Spring.WorldToScreenCoords(unit.x, unit.y + (def.height or unit.height) + 14, unit.z)
+			if y then
+				y = y - 35
+			end
+			-- Newer BuildETA versions follow the bottom of the bar stack. Use the
+			-- actual historical rows and never query the live unit's bar layout.
+			if unit.barOffset and bars and bars.getBuildBarLayout then
+				up = up or Spring.GetCameraVectors().up
+				local drop = unit.barDrop
+				local base = unit.y + unit.barOffset
+				local bx, by, bz =
+					Spring.WorldToScreenCoords(unit.x - up[1] * drop, base - up[2] * drop, unit.z - up[3] * drop)
+				if bx and by and bx > 0 and bx < width and by < height + size then
+					if by >= size + 12 then
+						x, y, z = bx, by - size - 6, bz
+					else
+						local step = unit.barStep
+						local _, top = Spring.WorldToScreenCoords(
+							unit.x + up[1] * step,
+							base + up[2] * step,
+							unit.z + up[3] * step
+						)
+						if top and top >= 0 and top + size + 6 <= height then
+							x, y, z = bx, top + 6, bz
+						end
+					end
+				end
+			end
+			if x and y and z and z < 1 and z >= 0 then
+				if not font then
+					font = WG.fonts.getFont(nil, 1.2, 0.2, 20)
+					if not font then
+						return
+					end
+					font:Begin()
+				end
+				local text = "\255\255\255\1"
+					.. BAR.I18N("ui.buildEstimate.time")
+					.. string.format(" \255\1\255\1%02d:%02d", math.floor(unit.eta / 60), unit.eta % 60)
+				gl.Color(1, 1, 1, fade)
+				font:Print(text, x, y, size, "co")
+			end
+		end
+	end
+	if font then
+		font:End()
+		gl.Color(1, 1, 1, 1)
+	end
+end
+
 local function presentScene()
 	if not captured or not scene or not visible() or not fullView() then
 		return
@@ -3934,17 +4315,21 @@ local function presentScene()
 	gl.Texture(scene)
 	-- The live frame was sharpened before this callin. Treat the recorded one alike.
 	local sharpness = sharpenShader and WG.cas and WG.cas.getSharpness and WG.cas.getSharpness()
-	if sharpenShader and sharpness and sharpness > 0 then
+	local _, _, paused = Spring.GetGameState()
+	local sharpen = (sharpness or 0) > 0
+	if sharpenShader and (sharpen or paused) then
 		gl.UseShader(sharpenShader)
-		gl.Uniform(uniforms.strength, -1 / (8 - 3 * math.min(sharpness, 2)))
+		gl.UniformInt(uniforms.paused, paused and 1 or 0)
+		gl.Uniform(uniforms.strength, sharpen and -1 / (8 - 3 * math.min(sharpness or 0, 2)) or 0)
 		gl.UniformInt(uniforms.offset, vpx, vpy)
 	end
 	gl.TexRect(0, 0, width, height, false, true)
-	if sharpness and sharpness > 0 then
+	if sharpenShader and (sharpen or paused) then
 		gl.UseShader(0)
 	end
 	gl.Texture(false)
 	gl.Blending(true)
+	detail.drawEstimates()
 	drawIcons()
 end
 
