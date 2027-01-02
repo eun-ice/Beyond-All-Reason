@@ -11,9 +11,12 @@
     "cached": "Saved through",
     "fast": "Prebuffer – Run the replay at 10x in the background without changing the preview speed.",
     "stopFast": "Stop prebuffering and restore the previous replay speed and pause state.",
-    "speed": "Choose the 3D preview speed.",
+    "speed": "Choose preview speed and direction.",
+    "reverse": "Reverse",
+    "reverseOn": "Play backwards at the selected speed.",
+    "reverseOff": "Play forwards at the selected speed.",
     "pause": "Pause preview. Right-click to change direction.",
-    "play": "Play preview. Right-click to play backwards.",
+    "play": "Play preview. Right-click to play in the opposite direction.",
     "close": "Return to the current view and live minimap"
   },
   "de": {
@@ -28,9 +31,12 @@
     "cached": "Gespeichert bis",
     "fast": "Prebuffer – Run the replay at 10x in the background without changing the preview speed.",
     "stopFast": "Stop prebuffering and restore the previous replay speed and pause state.",
-    "speed": "Geschwindigkeit der 3D-Vorschau wählen.",
+    "speed": "Tempo und Richtung der 3D-Vorschau wählen.",
+    "reverse": "Rückwärts",
+    "reverseOn": "Mit dem gewählten Tempo rückwärts abspielen.",
+    "reverseOff": "Mit dem gewählten Tempo vorwärts abspielen.",
     "pause": "Vorschau pausieren. Rechtsklick wechselt die Richtung.",
-    "play": "Vorschau abspielen. Rechtsklick spielt rückwärts ab.",
+    "play": "Vorschau abspielen. Rechtsklick spielt in die Gegenrichtung.",
     "close": "Zur aktuellen Ansicht und Live-Minimap wechseln"
   }
 }

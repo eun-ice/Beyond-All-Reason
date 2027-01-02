@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.18.0",
+		version = "0.19.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -5479,6 +5479,10 @@ function tab.speedRow(index)
 	return 85 + (#tab.speeds - index) * 30
 end
 
+tab.reverseRow = tab.speedRow(1) + 34
+tab.menuTop = tab.reverseRow + 38
+tab.menuLeft, tab.menuRight = 33, 143
+
 local function target(x, y)
 	if not visible() then
 		return
@@ -5490,7 +5494,10 @@ local function target(x, y)
 		return
 	end
 	x, y = (x - left) / scale, (y - bottom) / scale
-	if tab.speedMenu and x >= 46 and x <= 130 and y >= 78 and y <= tab.speedRow(1) + 37 then
+	if tab.speedMenu and x >= tab.menuLeft and x <= tab.menuRight and y >= 78 and y <= tab.menuTop then
+		if y >= tab.reverseRow and y < tab.reverseRow + 30 then
+			return tab.previewSpeed < 0 and "reverseOff" or "reverseOn"
+		end
 		for i, speed in ipairs(tab.speeds) do
 			local row = tab.speedRow(i)
 			if y >= row and y < row + 30 then
@@ -5606,15 +5613,16 @@ function tab.speedCaret(x, y)
 end
 
 function tab.drawSpeedMenu(hover)
-	local top = tab.speedRow(1) + 37
+	local x1, x2, top = tab.menuLeft, tab.menuRight, tab.menuTop
+	local reverse = tab.previewSpeed < 0
 	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
 	if draw and draw.Element then
-		draw.Element(left + 46 * scale, bottom + 78 * scale, left + 130 * scale, bottom + top * scale, 1, 1, 1, 1)
+		draw.Element(left + x1 * scale, bottom + 78 * scale, left + x2 * scale, bottom + top * scale, 1, 1, 1, 1)
 	else
 		rounded(
-			left + 46 * scale,
+			left + x1 * scale,
 			bottom + 78 * scale,
-			left + 130 * scale,
+			left + x2 * scale,
 			bottom + top * scale,
 			6,
 			{ 0.06, 0.06, 0.06, 0.93 }
@@ -5623,23 +5631,31 @@ function tab.drawSpeedMenu(hover)
 	gl.PushMatrix()
 	gl.Translate(left, bottom, 0)
 	gl.Scale(scale, scale, 1)
-	rounded(50, 82, 126, top - 4, 4, { 0.055, 0.055, 0.055, 0.78 })
+	rounded(x1 + 4, 82, x2 - 4, top - 4, 4, { 0.055, 0.055, 0.055, 0.78 })
+	local row = tab.reverseRow
+	if hover == "reverseOn" or hover == "reverseOff" then
+		rounded(x1 + 6, row, x2 - 6, row + 30, 3, { 0.28, 0.28, 0.28, 1 })
+	end
+	rounded(x1 + 9, row - 3, x2 - 9, row - 2, 0, { 1, 1, 1, 0.23 })
+	rounded(104, row + 8, 130, row + 22, 6, reverse and { 0.58, 0.39, 0.14, 1 } or { 0.28, 0.28, 0.28, 1 })
+	local knob = reverse and 118 or 106
+	rounded(knob, row + 10, knob + 10, row + 20, 5, reverse and { 1, 0.78, 0.38, 1 } or { 0.88, 0.88, 0.88, 1 })
 	for i, speed in ipairs(tab.speeds) do
 		local y = tab.speedRow(i)
-		if speed == tab.previewSpeed or speed == hover then
+		if speed == math.abs(tab.previewSpeed) or speed == hover then
 			local shade = speed == hover and 0.28 or 0.17
 			rounded(
-				52,
+				x1 + 6,
 				y + 1,
-				124,
+				x2 - 6,
 				y + 29,
 				3,
 				{ shade, shade, shade, 1 },
 				{ shade + 0.14, shade + 0.14, shade + 0.14, 1 }
 			)
 		end
-		if speed == tab.previewSpeed then
-			rounded(59, y + 12, 65, y + 18, 3, { 1, 0.78, 0.38, 1 })
+		if speed == math.abs(tab.previewSpeed) then
+			rounded(x1 + 14, y + 12, x1 + 20, y + 18, 3, { 1, 0.78, 0.38, 1 })
 		end
 	end
 	gl.Color(1, 1, 1, 1)
@@ -5661,7 +5677,7 @@ local function drawPanel(hover)
 	gl.Scale(scale, scale, 1)
 	box(12, 44, false, hover == "play" or hover == "pause")
 	if rate == 0 then
-		gl.BeginEnd(GL.TRIANGLES, triangle, 34, 36, 1)
+		gl.BeginEnd(GL.TRIANGLES, triangle, 34, 36, tab.previewSpeed < 0 and -1 or 1)
 	else
 		gl.Rect(28, 29, 32, 43)
 		gl.Rect(36, 29, 40, 43)
@@ -5706,10 +5722,12 @@ local function drawPanel(hover)
 		font:SetOutlineColor(0, 0, 0, 0.7)
 	end
 	if replay then
-		hudText(font, tab.previewSpeed .. "x", 81, 30, 16, "co", 1, 1, 1, 33)
+		local reverse = tab.previewSpeed < 0
+		hudText(font, tab.previewSpeed .. "x", 82, 30, 16, "co", 1, reverse and 0.78 or 1, reverse and 0.38 or 1, 37)
 		if tab.speedMenu then
+			hudText(font, label("reverse"), 72, tab.reverseRow + 10, 13, "co", 1, 1, 1, 54)
 			for i, speed in ipairs(tab.speeds) do
-				hudText(font, speed .. "x", 90, tab.speedRow(i) + 9, 15, "co", 1, 1, 1, 51)
+				hudText(font, (reverse and -speed or speed) .. "x", 90, tab.speedRow(i) + 9, 15, "co", 1, 1, 1, 59)
 			end
 		end
 	end
@@ -5795,21 +5813,29 @@ local function seek(x)
 	syncMinimap()
 end
 
+function tab.playPreview()
+	rate = tab.previewSpeed
+	if rate > 0 then
+		audio.resume()
+	else
+		audio.pause()
+	end
+end
+
 function widget:MousePress(x, y, button)
 	local item = target(x, y)
-	if item ~= "speed" then
+	local reverse = item == "reverseOn" or item == "reverseOff"
+	if item ~= "speed" and not reverse then
 		tab.speedMenu = false
 	end
 	if not item then
 		return false
 	end
-	if button == 3 and (item == "play" or item == "pause") then
-		if rate < 0 then
-			rate = -rate
-			audio.resume()
-		else
-			rate = -tab.previewSpeed
-			audio.pause()
+	local shortcut = button == 3 and (item == "play" or item == "pause")
+	if shortcut or (button == 1 and reverse) then
+		tab.previewSpeed = -tab.previewSpeed
+		if shortcut or rate ~= 0 then
+			tab.playPreview()
 		end
 		return true
 	end
@@ -5833,13 +5859,12 @@ function widget:MousePress(x, y, button)
 	elseif item == "speed" then
 		tab.speedMenu = not tab.speedMenu
 	elseif type(item) == "number" then
-		tab.previewSpeed = item
+		tab.previewSpeed = tab.previewSpeed < 0 and -item or item
 		if rate ~= 0 then
-			rate = rate < 0 and -item or item
+			rate = tab.previewSpeed
 		end
 	elseif item == "play" then
-		audio.resume()
-		rate = tab.previewSpeed
+		tab.playPreview()
 	elseif item == "pause" then
 		audio.pause()
 		rate = 0
