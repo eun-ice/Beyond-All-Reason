@@ -5,11 +5,11 @@ Rewatch a fight from any angle while spectating a match or watching a replay. Th
 ## How to rewind
 
 1. Enable the Picture-in-Picture (PIP) minimap and its history. Switch to full spectator vision and wait a few seconds for history to build up.
-2. Click **3D** under the replay speed buttons or the rewind icon at the bottom centre when spectating live. You can also press **Ctrl+Shift+F9**. The viewer opens paused about ten seconds back.
+2. Click the **◀◀** rewind icon under the replay speed buttons or the rewind icon at the bottom centre when spectating live. You can also press **Ctrl+Shift+F9**. The viewer opens paused about ten seconds back.
 3. Drag the 3D timeline or use its buttons to play backwards, pause or play forwards. Move the camera as usual.
 4. Click **LIVE** to return to the current frame and live minimap. Press **Esc** to return while restoring the previous minimap mode.
 
-The minimap, recent chat and the watched team's resource bars follow the 3D timeline. In two-sided matches, the Spectator HUD follows it too. A dash means no data was recorded.
+When reviewing the current session, the minimap, recent chat and the watched team's resource bars follow the 3D timeline. In two-sided matches, the Spectator HUD follows it too. A dash means no data was recorded.
 
 White rings mark free metal spots and green rings mark free geothermal vents. Both follow the timeline and your spot display settings.
 
@@ -20,6 +20,14 @@ Play forwards to hear nearby shots, explosions and announcer messages. Pausing, 
 Health, construction, shield and EMP bars use BAR's status icons and numbers. A stunned unit shows seconds remaining and a blue electrical effect driven by the recorded EMP value. Nano cubes travel from builders to their targets and a pulsing grid shows construction progress.
 
 With full shadows enabled, the viewer estimates terrain shadows from the cached height map. Historical units, rocks, trees and wrecks cast shadows. With Map Edge Extension and the rewind HUD enabled, the mirrored terrain outside the map is visible too.
+
+## Jump ahead in a saved replay
+
+With 3D Rewind 0.15.0 bundled in BAR Replay Launcher, the first viewing saves completed sections as you play. Open the same replay again, wait for the map and PIP history to initialize, then click **◀◀** and drag to any saved time. **CACHE** shows the available timeline. Hover over it for the saved duration. The green marker shows where **LIVE** will take you.
+
+The camera moves freely in the saved scene. Recoil still simulates the replay from the start. When you seek ahead, a running replay below 10× temporarily speeds up to 10×. Returning to LIVE or catching up restores the previous speed unless you changed it. A paused replay stays paused. The minimap cannot show future positions. Chat and voice announcements are session-only. Types that have no live model yet can use a static pose.
+
+The launcher supplies a private working file and a key for the replay, engine, map, game and file format. These files are optional. A standalone installation or live spectator session keeps the usual in-memory history. With a writable cache, full-rate samples stay in memory for one minute. Completed older sections supply two poses per second, finer combat and construction samples, and the corresponding PIP history on demand. The viewer keeps the index, feature changes and a small window of decoded details in memory. Only completed sections can be reused after a restart.
 
 ## Limitations
 

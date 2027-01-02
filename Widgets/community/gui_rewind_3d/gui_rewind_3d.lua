@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.14.0",
+		version = "0.15.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -232,6 +232,38 @@ local function fullView()
 	return (spec or replay) and full
 end
 
+function tab.cached()
+	local store = view and view.store ---@type table?
+	return store and store.rewindCache
+end
+
+function tab.stopCatchup()
+	if tab.speed then
+		local wanted = Spring.GetGameSpeed()
+		if wanted == 10 then
+			Spring.SendCommands("setspeed " .. tab.speed)
+		end
+		tab.speed = nil
+	end
+end
+
+function tab.catchup()
+	-- A locally paused demo can still report paused=false. Wait for an
+	-- advancing simulation frame before changing the replay speed.
+	local live = tab.cached() and Spring.GetGameFrame()
+	local advancing = live and tab.live and live > tab.live
+	tab.live = live
+	if not live or dragging or frame <= live + fps then
+		tab.stopCatchup()
+	elseif advancing and not tab.speed and Spring.GetGameSpeed then
+		local wanted, _, paused = Spring.GetGameSpeed()
+		if not paused and wanted and wanted < 10 then
+			tab.speed = wanted
+			Spring.SendCommands("setspeed 10")
+		end
+	end
+end
+
 -- Only PIP 0 is the minimap. A different PIP may be feeding the shared log.
 local minimap ---@type table?
 
@@ -254,7 +286,13 @@ local function syncMinimap()
 		return
 	end
 	local mapView = pip.historyGetView()
-	if not mapView or not view or mapView.store ~= view.store or view.store ~= WG.pipHistoryStore or not fullView() then
+	if
+		not mapView
+		or not view
+		or mapView.store ~= WG.pipHistoryStore
+		or (not tab.cached() and mapView.store ~= view.store)
+		or not fullView()
+	then
 		return
 	end
 	local active, position, playing = pip.historyGetState()
@@ -291,14 +329,19 @@ local function restoreMinimap()
 	end
 	local pip = saved.owner
 	local mapView = pip.historyGetView()
-	if not mapView or not view or mapView.store ~= view.store then
+	if
+		not mapView
+		or not view
+		or mapView.store ~= WG.pipHistoryStore
+		or (not tab.cached() and mapView.store ~= view.store)
+	then
 		return
 	end
 	if
 		saved.previous
 		and fullView()
 		and pip.getHistoryEnabled()
-		and view.store == WG.pipHistoryStore
+		and mapView.store == WG.pipHistoryStore
 		and not (pip.IsMinimized and pip.IsMinimized())
 	then
 		pip.historySeek(saved.previous)
@@ -408,6 +451,9 @@ do
 
 	-- Share the exact 3D positions with the renderer, even when playback is muted.
 	function audio.events(store, f)
+		if store and store.rewindCache then
+			return store.rewindCache:get("events", f)
+		end
 		if source == store and f >= start and f > latest - slots then
 			local row = log[f % slots]
 			if row and row.frame == f then
@@ -694,11 +740,11 @@ do
 			cursor = frame
 		end
 		local forward = frame > from and frame - from <= fps * 0.5
-		local oldest = math.max(start, latest - slots + 1)
+		local oldest = tab.cached() and 0 or math.max(start, latest - slots + 1)
 		budget = 16
 		if forward then
 			for f = math.floor(from) + 1, math.floor(frame) do
-				local row = log[f % slots] ---@type RewindSoundFrame?
+				local row = audio.events(state.store, f) ---@type RewindSoundFrame?
 				if row and row.frame == f and f >= oldest then
 					if row.voice then
 						playVoice(row.voice)
@@ -778,6 +824,11 @@ do
 end
 
 local function close()
+	tab.live = nil
+	tab.stopCatchup()
+	if tab.cached() then
+		tab.cached():release()
+	end
 	local overlay = WG.rewind3dOverlay ---@type table?
 	if overlay and overlay.close then
 		overlay.close()
@@ -2019,6 +2070,9 @@ function detail.remove(slot)
 end
 
 function detail.step(f)
+	if tab.cached() then
+		return poseStep
+	end
 	if f < detail.sparse then
 		return fps
 	elseif f < detail.coarse then
@@ -2049,6 +2103,16 @@ function detail.thin(edge, limit, step)
 end
 
 function detail.manage(f)
+	-- Once a tick is durable its 2 Hz poses can replace older full-rate
+	-- poses. Keep a ten-second margin for effects and interpolation.
+	local disk = detail.disk
+	if disk and not disk.broken and disk.file and f >= 60 * fps and disk.last >= f - 60 * fps then
+		local expired = f - 60 * fps
+		local slot = (expired / poseStep) % poseSlots
+		if samples[slot] and samples[slot].frame == expired then
+			detail.remove(slot)
+		end
+	end
 	local oldest = f - poseStep * poseSlots
 	oldest = oldest - oldest % fps
 	detail.coarse = math.max(detail.coarse, oldest)
@@ -2719,6 +2783,49 @@ function detail.save(tick, id, packed)
 	end
 end
 
+-- Disk history is separate from the running PIP feeder.
+function detail.openCache()
+	if not replay or not io or not io.open or not VFS.ZlibCompress then
+		return
+	end
+	local library = VFS.Include("luaui/Widgets/gui_rewind_3d/include/replay_cache.lua", nil, VFS.ZIP)
+	detail.disk = library.open()
+end
+
+detail.source = {
+	sample = function(f)
+		local t = samples[(f / poseStep) % poseSlots] ---@type table?
+		if t and t.frame == f then
+			return t
+		end
+	end,
+	motion = function(f)
+		local m = motion.ticks[(f / motion.step) % motion.slots] ---@type table?
+		if m and m.frame == f then
+			return m
+		end
+	end,
+	event = function(f)
+		return audio.events(WG.pipHistoryStore, f)
+	end,
+	stats = function(f)
+		return hud.samples[f]
+	end,
+}
+
+function detail.capture()
+	local cache = detail.disk
+	if not cache or cache.disabled or not fullView() or not WG.pipHistoryStore then
+		return
+	end
+	detail.source.anchors = motion.anchors
+	local ok, err = pcall(cache.record, cache, WG.pipHistoryStore, detail.source)
+	if not ok then
+		cache.disabled = true
+		Spring.Echo("3D Rewind cache write failed", tostring(err))
+	end
+end
+
 function widget:GameFrame(f)
 	if f % fps == 0 then
 		sampleStats(f)
@@ -2726,6 +2833,7 @@ function widget:GameFrame(f)
 	if f % poseStep ~= 0 then
 		return
 	end
+	detail.capture()
 	local store = available()
 	if poseStore and (poseStore ~= store or f <= lastSample) then
 		clearPoses()
@@ -2843,6 +2951,9 @@ function widget:GameFrame(f)
 end
 
 local function sampleAt(f)
+	if tab.cached() then
+		return tab.cached():get("samples", f)
+	end
 	if f <= lastSample - poseSlots * poseStep then
 		return
 	end
@@ -2851,7 +2962,7 @@ local function sampleAt(f)
 end
 
 function motion.shotHeights(state)
-	if poseStore and poseStore == state.store and detail.step(frame) == poseStep then
+	if (tab.cached() or poseStore and poseStore == state.store) and detail.step(frame) == poseStep then
 		local tick = sampleAt(frame - frame % poseStep)
 		return detail.readGroups(tick and tick.shots, detail.shotCache)
 	end
@@ -2967,14 +3078,32 @@ local function pieceMatrix(m, a, b, n, t)
 		u * a[n + 1] + t * b[n + 1], u * a[n + 2] + t * b[n + 2], u * a[n + 3] + t * b[n + 3], 1
 end
 
+detail.fallback = {}
+function detail.cachedModel(defID, pose)
+	local def = UnitDefs[defID]
+	if not def or not motion.hasDoors(def) or not def.isBuilding then
+		return
+	end
+	local found = detail.fallback[defID]
+	if found == nil and (detail.modelCount or 0) < 24 then
+		local ok, result = pcall(tab.cached().model, def.modelpath, (#pose - 10) / 16)
+		found = ok and result or false
+		detail.fallback[defID] = found
+		if found then
+			detail.modelCount = (detail.modelCount or 0) + 1
+		end
+	end
+	return found
+end
+
 ---@param unit RewindModel
 local function applyPose(unit, id)
 	unit.lists = nil
 	local model = models[unit.defID]
-	if not model or not poseStore or poseStore ~= WG.pipHistoryStore then
+	if not tab.cached() and (not model or not poseStore or poseStore ~= WG.pipHistoryStore) then
 		return
 	end
-	local step = detail.step(frame)
+	local step = tab.cached() and motion.step or detail.step(frame)
 	local f = math.floor(frame / step) * step
 	local from, to = poseAt(id, f), poseAt(id, f + step)
 	if
@@ -2988,6 +3117,15 @@ local function applyPose(unit, id)
 	end
 	if not from then
 		return
+	end
+	if not model and tab.cached() then
+		model = detail.cachedModel(unit.defID, from)
+	end
+	if not model or tab.cached() and #from < 10 + #model.lists * 16 then
+		return
+	end
+	if tab.cached() and to and #to < #model.lists * 16 + 10 then
+		to = nil
 	end
 	if unit.from ~= from or unit.to ~= to then
 		unit.from, unit.to = from, to
@@ -3040,6 +3178,9 @@ end
 -- Unpack the samples of one tick into ID lookups, reusing the two tables while playback advances.
 function motion.at(slot, f)
 	local tick = motion.ticks[(f / motion.step) % motion.slots] ---@type table?
+	if tab.cached() then
+		tick = tab.cached():get("motion", f)
+	end
 	if tick and tick.frame ~= f then
 		tick = nil
 	end
@@ -3090,7 +3231,9 @@ end
 function motion.facing(id, from, to, t)
 	local a = from and from.heading[id]
 	local b = to and to.heading[id] or a
-	local heading = a and a + t * ((b - a + 32768) % 65536 - 32768) or motion.anchors[id] or nil
+	local heading = a and a + t * ((b - a + 32768) % 65536 - 32768)
+		or (tab.cached() and tab.cached().anchors or motion.anchors)[id]
+		or nil
 	local aimA, aimB = from and from.aim[id], to and to.aim[id]
 	if not heading or not (aimA or aimB) then
 		return heading and heading * 360 / 65536
@@ -3301,6 +3444,44 @@ function widget:SettingChanged(key)
 	end
 end
 
+---@return table? store, string? reason, number first, number last, table? disk
+function detail.timeline()
+	local store, reason, startFrame, endFrame = available()
+	local disk = detail.disk
+	tab.recorded, tab.earliest = endFrame, startFrame
+	if disk and not disk.broken and #disk.ticks >= 2 and (store or reason == "wait") then
+		return WG.pipHistoryStore, nil, disk.ticks[1].frame, math.max(endFrame or 0, disk.last or disk.loaded), disk
+	end
+	return store, reason, startFrame or 0, endFrame or 0, nil
+end
+
+function detail.selectView(store, disk)
+	if
+		disk
+		and frame <= (disk.last or disk.loaded)
+		and (frame > (tab.recorded or 0) or frame < (tab.earliest or 0) or frame <= lastSample - 50 * fps)
+	then
+		if not tab.cached() then
+			restoreMinimap()
+			local ok, cached = pcall(disk.viewer, disk, history)
+			if not ok then
+				disk.broken = true
+				Spring.Echo("3D Rewind cache unavailable", tostring(cached))
+				return false
+			end
+			view = cached
+			sceneFrame = nil
+		end
+	elseif not view or tab.cached() then
+		if tab.cached() then
+			tab.cached():release()
+		end
+		view = history.newView(store)
+		sceneFrame = nil
+	end
+	return true
+end
+
 local function toggle()
 	if not eligible() then
 		return false
@@ -3313,7 +3494,7 @@ local function toggle()
 		return false
 	end
 
-	local store, reason, startFrame, endFrame = available()
+	local store, reason, startFrame, endFrame, disk = detail.timeline()
 	if not store then
 		Spring.Echo(label(reason))
 		return true
@@ -3334,9 +3515,11 @@ local function toggle()
 		createGroundShader()
 	end
 	first, last = startFrame, endFrame
-	frame = math.max(first, last - 10 * fps)
+	frame = math.max(first, math.min(last, disk and Spring.GetGameFrame() or last) - 10 * fps)
 	rate = 0
-	view = history.newView(store)
+	if not detail.selectView(store, disk) then
+		return true
+	end
 	muteLiveSounds()
 	syncMinimap()
 	useTopbar()
@@ -3349,6 +3532,10 @@ local function toggle()
 end
 
 function widget:Initialize()
+	local ok, err = pcall(detail.openCache)
+	if not ok then
+		Spring.Echo("3D Rewind cache unavailable", tostring(err))
+	end
 	audio.update()
 	resize()
 	updateChat()
@@ -3361,7 +3548,16 @@ function widget:LanguageChanged()
 end
 
 function widget:Shutdown()
+	if detail.disk then
+		detail.capture()
+		detail.disk:close()
+	end
 	audio.detach()
+	for _, model in pairs(detail.fallback) do
+		if model then
+			deletePieces(model.lists)
+		end
+	end
 	disconnectChat()
 	for _, model in pairs(models) do
 		if model then
@@ -3411,8 +3607,8 @@ function widget:Update(dt)
 	if not view then
 		return
 	end
-	local store, _, startFrame, endFrame = available()
-	if not visible() or store ~= view.store then
+	local store, _, startFrame, endFrame, disk = detail.timeline()
+	if not visible() or not store or (not tab.cached() and store ~= view.store) then
 		close()
 		return
 	end
@@ -3424,6 +3620,14 @@ function widget:Update(dt)
 	useTopbar()
 	first, last = startFrame, endFrame
 	frame = math.max(first, math.min(last, frame + rate * dt * fps))
+	if not detail.selectView(store, disk) then
+		close()
+		return
+	end
+	tab.catchup()
+	if tab.cached() then
+		tab.cached():collect()
+	end
 	syncMinimap()
 	if (frame == first and rate < 0) or (frame == last and rate > 0) then
 		rate = 0
@@ -3948,7 +4152,7 @@ end
 local function collectUnits(state)
 	local cx, cy, cz = Spring.GetCameraPosition()
 	prepareIcons()
-	local tick = poseStore == state.store and sampleAt(frame - frame % detail.step(frame))
+	local tick = (tab.cached() or poseStore == state.store) and sampleAt(frame - frame % detail.step(frame))
 	-- A sparse sample can predate a hit or completion that PIP already knows about.
 	local vitals, indices = detail.readGroups(detail.step(frame) == poseStep and tick and tick.vitals, detail)
 	-- Match BuildETA using the preceding second, never progress from after the viewed frame.
@@ -3956,7 +4160,7 @@ local function collectUnits(state)
 	local previous, prior = detail.readGroups(past and past.vitals, detail.earlier)
 	local base = math.floor(frame / motion.step) * motion.step
 	local from, to
-	if poseStore == state.store then
+	if tab.cached() or poseStore == state.store then
 		if motion.to.tick and motion.to.tick.frame == base then
 			motion.from, motion.to = motion.to, motion.from
 		end
@@ -4168,8 +4372,8 @@ function motion.drawHubs(count)
 				impact(unit.x, unit.y + core[1], unit.z, core[2] * 1.6, 25 + frame / fps + unit.seed * 6.28)
 			end
 		end
-		local model = unit.lists and models[unit.defID] or nil ---@type {fan: integer?, door: integer}?
-		if model and model.fan and unit.build >= 1 and unit.distanceSq < 2400 ^ 2 then
+		local model = unit.lists and (models[unit.defID] or detail.fallback[unit.defID]) or nil ---@type {fan: integer?, door: integer}?
+		if model and model.fan and model.door and unit.build >= 1 and unit.distanceSq < 2400 ^ 2 then
 			local door = unit.matrices[model.door]
 			local fan = unit.matrices[model.fan]
 			if door and fan then
@@ -4427,7 +4631,7 @@ local function drawScene(state, program)
 		gl.Blending(GL.ONE, GL.ONE_MINUS_SRC_ALPHA)
 		gl.UseShader(effectShader)
 		gl.BeginEnd(GL.QUADS, drawEffects, state)
-		if poseStore == state.store then
+		if tab.cached() or poseStore == state.store then
 			gl.BeginEnd(GL.QUADS, drawNano, math.floor(frame / poseStep) * poseStep)
 		end
 		gl.BeginEnd(GL.QUADS, motion.drawHubs, count)
@@ -4628,9 +4832,36 @@ function tab.captureEdge()
 end
 
 -- Capture before live scars, ground flashes and contact shadows.
+function detail.materialize()
+	if not view then
+		return false
+	end
+	if tab.cached() then
+		tab.cached():prepare(frame)
+	end
+	if view.outFrame ~= frame or view.generation ~= view.store.generation then
+		if not view:Materialize(frame) then
+			return false
+		end
+		if type(view.CollectEvents) == "function" then
+			view:CollectEvents(frame, 75, 10, 0)
+		end
+		if type(view.CollectProjectiles) == "function" then
+			view:CollectProjectiles(frame)
+		end
+	end
+	return true
+end
+
 function widget:DrawPreDecals()
 	captured = false
-	if not view or not shader or not visible() or not fullView() or view.store ~= WG.pipHistoryStore then
+	if
+		not view
+		or not shader
+		or not visible()
+		or not fullView()
+		or (not tab.cached() and view.store ~= WG.pipHistoryStore)
+	then
 		return
 	end
 	view.store:Want(frame)
@@ -4640,17 +4871,16 @@ function widget:DrawPreDecals()
 		captured = true
 		return
 	end
-	if view.outFrame ~= frame or view.generation ~= view.store.generation then
-		if not view:Materialize(frame) then
-			close()
-			return
+	local ok, ready = pcall(detail.materialize)
+	if not ok or not ready then
+		if tab.cached() then
+			tab.cached().broken = true
 		end
-		if type(view.CollectEvents) == "function" then
-			view:CollectEvents(frame, 75, 10, 0)
+		if not ok then
+			Spring.Echo("3D Rewind read failed", tostring(ready))
 		end
-		if type(view.CollectProjectiles) == "function" then
-			view:CollectProjectiles(frame)
-		end
+		close()
+		return
 	end
 	scene = scene or gl.CreateTexture(width, height, { min_filter = GL.NEAREST, mag_filter = GL.NEAREST })
 	if not scene then
@@ -4867,7 +5097,11 @@ local function totalsAt(state, sides)
 	if hud.totals and hud.frame == frame and hud.generation == state.generation and hud.source == state then
 		return hud.totals
 	end
-	local sample = hud.store == state.store and hud.samples[math.floor(frame / fps) * fps]
+	local f = math.floor(frame / fps) * fps
+	local sample = hud.store == state.store and hud.samples[f]
+	if tab.cached() then
+		sample = tab.cached():get("stats", f)
+	end
 	local totals = {}
 	local resources = {}
 	for i, side in ipairs(sides) do
@@ -5210,7 +5444,7 @@ function widget:DrawScreenPost()
 		return
 	end
 	hud.presented = false
-	if view and captured and visible() and fullView() and view.store == WG.pipHistoryStore then
+	if view and captured and visible() and fullView() and (tab.cached() or view.store == WG.pipHistoryStore) then
 		restorePanel(panels.vote)
 		if type(view.ResourcesAt) == "function" then
 			drawHud(view)
@@ -5258,8 +5492,19 @@ end
 function widget:GetTooltip(x, y)
 	local item = target(x, y)
 	if item == "open" then
-		local _, reason = available()
+		local _, reason = detail.timeline()
 		return label("open") .. "\n" .. label(reason or "help")
+	end
+	if item == "controls" and detail.disk and detail.disk.loaded > 0 then
+		local length = Spring.GetReplayLength and Spring.GetReplayLength()
+		return label("controls")
+			.. "\n"
+			.. label("cached")
+			.. " "
+			.. clockText(last)
+			.. (length and length > 0 and (" / " .. clockText(length * fps)) or "")
+			.. "\n"
+			.. label("catchup")
 	end
 	if item and item ~= "panel" then
 		return label(item)
@@ -5324,6 +5569,11 @@ local function drawPanel(hover)
 	if cursor > trackLeft + 1 then
 		rounded(trackLeft, 21, cursor, 27, 1, { 0.1, 0.56, 0.48, 1 }, { 0.35, 0.92, 0.83, 1 })
 	end
+	if detail.disk and detail.disk.loaded > 0 then
+		local live = trackLeft
+			+ (trackRight - trackLeft) * math.max(0, math.min(1, (Spring.GetGameFrame() - first) / (last - first)))
+		rounded(live - 2, 15, live + 2, 33, 1, { 0.34, 1, 0.55, 1 })
+	end
 	local grip = (hover == "controls" or dragging) and 8 or 6
 	if draw and draw.Slider and draw.SliderKnob then
 		draw.SliderKnob(cursor, 24, grip)
@@ -5340,7 +5590,19 @@ local function drawPanel(hover)
 		font:SetOutlineColor(0, 0, 0, 0.7)
 	end
 	hudText(font, liveLabel, 542, 30, 16, "co", 1, 1, 1, 52)
-	hudText(font, title, trackLeft, 42, 16, "o", 0.35, 0.92, 0.83, 155)
+	hudText(
+		font,
+		detail.disk and detail.disk.loaded > 0 and ("CACHE   " .. liveLabel .. " " .. clockText(Spring.GetGameFrame()))
+			or title,
+		trackLeft,
+		42,
+		16,
+		"o",
+		0.35,
+		0.92,
+		0.83,
+		155
+	)
 	hudText(font, clockText(frame) .. "  /  " .. clockText(last), trackRight, 42, 15, "ro", 1, 1, 1, 170)
 	if font then
 		font:End()
@@ -5379,33 +5641,18 @@ local function drawTab(hovered, pressed)
 		gl.Rect(tab.left, tab.bottom, tab.right, tab.top)
 	end
 	local x, y = (tab.left + tab.right) / 2, (tab.bottom + tab.top) / 2
-	if not replay then
-		gl.Color(0.35, 0.92, 0.83, 1)
-		gl.PushMatrix()
-		gl.Translate(x, y, 0)
-		gl.Scale(scale * 0.8, scale * 0.8, 1)
-		gl.BeginEnd(GL.TRIANGLES, rewindIcon, 0, 0)
-		gl.PopMatrix()
-		return
-	end
-	local size = math.floor(0.0115 * width + 0.5)
-	local font = tab.font or (WG.fonts and WG.fonts.getFont and WG.fonts.getFont(2, 1.6))
-	tab.font = font
-	if font then
-		font:Begin()
-		font:SetTextColor(0.35, 0.92, 0.83, 1)
-		font:SetOutlineColor(0, 0, 0, 0.7)
-		font:Print(tab.label, x, y, size, "cvo")
-		font:End()
-	else
-		gl.Color(0.35, 0.92, 0.83, 1)
-		gl.Text(tab.label, x, y - size * 0.35, size, "co")
-	end
+	local iconScale = replay and math.min((tab.right - tab.left) / 36, (tab.top - tab.bottom) / 28) or scale * 0.8
+	gl.Color(0.35, 0.92, 0.83, 1)
+	gl.PushMatrix()
+	gl.Translate(x, y, 0)
+	gl.Scale(iconScale, iconScale, 1)
+	gl.BeginEnd(GL.TRIANGLES, rewindIcon, 0, 0)
+	gl.PopMatrix()
 end
 
 function widget:DrawScreen()
 	presentScene()
-	if view and captured and visible() and fullView() and view.store == WG.pipHistoryStore then
+	if view and captured and visible() and fullView() and (tab.cached() or view.store == WG.pipHistoryStore) then
 		hud.presented = true
 		drawChat()
 		prepareHud(view)
@@ -5417,7 +5664,6 @@ function widget:DrawScreen()
 	end
 	if not title then
 		title, liveLabel = label("open"), label("live")
-		tab.label = label("button")
 	end
 	local mx, my, pressed = Spring.GetMouseState()
 	local hover = target(mx, my)
@@ -5476,6 +5722,9 @@ function widget:MouseMove(x)
 end
 
 function widget:MouseRelease()
+	if dragging and replay and detail.disk then
+		tab.live = Spring.GetGameFrame()
+	end
 	dragging = false
 	return true
 end

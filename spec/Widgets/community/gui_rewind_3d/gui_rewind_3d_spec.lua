@@ -307,6 +307,17 @@ local function setupMinimap(map)
 end
 
 describe("3D Rewind", function()
+	it("uses the double rewind icon on the replay button", function()
+		local w, state, graphics = setupViewer()
+		state.toggle()
+		local vertices = 0
+		graphics.Vertex = function()
+			vertices = vertices + 1
+		end
+		w:DrawScreen()
+		assert.equal(6, vertices)
+	end)
+
 	it("drives the minimap from the 3D clock during playback and scrubbing, then restores live mode", function()
 		local map = {}
 		local widget = setupMinimap(map)
@@ -2240,5 +2251,60 @@ describe("3D Rewind", function()
 		widget:DrawPreDecals()
 		assert.equal(16, #emitted)
 		assert.is_true(emitted[1][1] > 17500)
+	end)
+end)
+
+describe("replay cache", function()
+	it("seeks ahead separately and restores playback speed on LIVE", function()
+		local live = 150
+		local speed, released = 1, false ---@type number, boolean
+		local w, s, _, env = setupViewer(nil, function(e, store)
+			e.io = { open = noop }
+			e.VFS.ZlibCompress = noop
+			local include = e.VFS.Include
+			e.VFS.Include = function(path, ...)
+				if path:find("replay_cache") then
+					return {
+						open = function()
+							return {
+								loaded = 55800,
+								collect = noop,
+								ticks = { { frame = 59 }, { frame = 55800 } },
+								viewer = function(cache, h)
+									local v = h.newView()
+									v.store = { rewindCache = cache, Want = noop }
+									return v
+								end,
+								release = function()
+									released = true
+								end,
+							}
+						end,
+					}
+				end
+				return include(path, ...)
+			end
+			e.Spring.GetGameFrame = function()
+				return live
+			end
+			e.Spring.GetGameSpeed = function()
+				return speed, speed, false
+			end
+			e.Spring.SendCommands = function(c)
+				speed = tonumber(c:match("setspeed (.*)")) or speed
+			end
+		end)
+		local store = env.WG.pipHistoryStore
+		w:MousePress(720, 43, 1)
+		w:MouseRelease()
+		w:Update(0)
+		assert.equal(1, speed)
+		live = 151
+		w:Update(0)
+		assert.equal(10, speed)
+		s.toggle()
+		assert.equal(1, speed)
+		assert.is_true(released)
+		assert.equal(store, env.WG.pipHistoryStore)
 	end)
 end)
