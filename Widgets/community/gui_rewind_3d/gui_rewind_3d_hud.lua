@@ -275,6 +275,14 @@ local function updateList(row, state, frame, live)
 	end
 end
 
+function api.rosterAt(frame)
+	for i = #rosterLog, 1, -1 do
+		if rosterLog[i].frame <= frame then
+			return rosterLog[i]
+		end
+	end
+end
+
 function api.prepare(state, frame, save, restore, release)
 	restorePanel, releasePanel = restore, release
 	awards.saved, list.saved = false, false
@@ -297,13 +305,7 @@ function api.prepare(state, frame, save, restore, release)
 		discardRenderer()
 		return
 	end
-	local row
-	for i = #rosterLog, 1, -1 do
-		if rosterLog[i].frame <= frame then
-			row = rosterLog[i]
-			break
-		end
-	end
+	local row = api.rosterAt(frame)
 	if not row then
 		discardRenderer()
 		return

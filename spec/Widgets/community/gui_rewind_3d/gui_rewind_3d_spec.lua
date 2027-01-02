@@ -14,6 +14,8 @@ local function setupViewer(recording, prepare)
 		Want = noop,
 	}
 	local history = {
+		FEAT_CREATED = 1,
+		FEAT_GONE = 2,
 		F_RADAR = 1,
 		newView = function()
 			if recording then
@@ -992,6 +994,8 @@ describe("3D Rewind", function()
 		end
 		f, resigned = 40, true
 		overlay:TeamDied(2)
+		assert.is_false(env.WG.rewind3dOverlay.rosterAt(39).players[6][3])
+		assert.is_true(env.WG.rewind3dOverlay.rosterAt(40).players[6][3])
 		render(39)
 		assert.same({ players = { 6 }, dead = false, metal = 41, energy = 78, conversion = 0.65 }, snapshot)
 		assert.is_true(settings.m_active_Table.resources and settings.m_active_Table.income)
@@ -1534,6 +1538,117 @@ describe("3D Rewind", function()
 		drawn, metalOnly = {}, true
 		widget:DrawPreDecals()
 		assert.same({ 2, 2 }, drawn)
+	end)
+
+	it("bridges the interval between live reclaim and the next PIP tick", function()
+		local widget, state, graphics, env = setupViewer(nil, function(e)
+			e.FeatureDefs[4].name = "rock"
+			e.Spring.GetGroundNormal = function()
+				return 0, 0.8, 0.6
+			end
+			e.Spring.GetVectorFromHeading = function()
+				return 1, 0
+			end
+		end)
+		local store = env.WG.pipHistoryStore
+		local placement, slope, heading = nil, 0, 0
+		graphics.Rotate = function(angle, x, y)
+			if x == 0.6 then
+				slope = angle
+			end
+			if y == 1 then
+				heading = angle
+			end
+		end
+		graphics.Translate = function(x, y, z)
+			if x == 35 then
+				placement = { x, y, z }
+			end
+		end
+		-- A new wreck has replaced the missing rock in the live view. An already
+		-- recorded feature and a short-lived wreck must not be restored twice.
+		store.pendingEv = {
+			{ 2, 5, 4, 35.2, 64.8, 32768, 1190 },
+			{ 1, 1, 1, 10, 20, 32768, 1191 },
+			{ 2, 2, 2, 10, 20, 32768, 1192 },
+			{ 1, 8, 1, 10, 20, 32768, 1193 },
+			{ 2, 8, 1, 10, 20, 32768, 1194 },
+			{ 2, 9, 1, 10, 20, 32768, 1195 },
+		}
+		store.pendingEvN = 5
+		widget:DrawPreDecals()
+		assert.same({ 4, 4 }, state.features)
+		assert.same({ 35, 0, 65 }, placement)
+		assert.near(36.87, slope, 0.01)
+		assert.near(90, heading, 0.01)
+		-- PIP keeps the old event tables around for reuse after a tick.
+		store.pendingEvN, state.features = 0, {}
+		widget:DrawPreDecals()
+		assert.same({ 1, 4 }, state.features)
+	end)
+
+	it("labels a historical commander after its live unit is gone and respects the name tag setting", function()
+		local widget, state, _, env = setupAnimation()
+		state.dead = true
+		env.UnitDefs[1].customParams.iscommander = "1"
+		local printed = {}
+		env.WG.nametags = {}
+		env.WG.rewind3dOverlay = {
+			rosterAt = function(f)
+				assert.is_true(f < 1200)
+				return {
+					ids = { 4, 5 },
+					players = { [4] = { "Spec", true, true, 3 }, [5] = { "Commander", true, false, 3 } },
+				}
+			end,
+		}
+		env.BAR.Utilities = { Color = {
+			ColorIsDark = function()
+				return true
+			end,
+		} }
+		env.Spring.GetGameRulesParam = noop
+		env.Spring.WorldToScreenCoords = function(x, _y, z)
+			assert.same({ 50, 80 }, { x, z })
+			return 450, 370, 0.5
+		end
+		local font = {
+			Begin = noop,
+			End = noop,
+			SetTextColor = noop,
+			SetOutlineColor = noop,
+			Print = function(_, name, x, y)
+				printed[#printed + 1] = { name, x, y }
+			end,
+		}
+		env.WG.fonts = {
+			getFont = function(_, _, outline)
+				if outline then
+					return font
+				end
+			end,
+		}
+		widget:DrawPreDecals()
+		widget:DrawScreen()
+		env.WG.nametags = nil
+		widget:DrawScreen()
+		assert.same({ { "Commander", 450, 370 } }, printed)
+		-- An early cached view can precede the first roster snapshot.
+		env.WG.nametags, env.WG.rewind3dOverlay = {}, nil
+		env.Spring.GetPlayerList = function(team)
+			assert.equal(3, team)
+			return { 5 }
+		end
+		env.Spring.GetPlayerInfo = function()
+			return "Player", true, false, 3
+		end
+		env.WG.playernames = {
+			getPlayername = function(id)
+				return "Alias" .. id
+			end,
+		}
+		widget:DrawScreen()
+		assert.same({ "Alias5", 450, 370 }, printed[2])
 	end)
 
 	it("draws unchanged and historical features even without units", function()

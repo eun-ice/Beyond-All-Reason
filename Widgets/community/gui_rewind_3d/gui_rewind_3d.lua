@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.20.0",
+		version = "0.21.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -3710,26 +3710,69 @@ local function collectFeature(defID, id, entry)
 	item.defID, item.id = defID, id
 	if entry then
 		item.x, item.y, item.z, item.angle = entry.x, y, entry.z, entry.heading * 360 / 65536
+		item.tilt = nil
+		if group == rocks then
+			-- Match Recoil's heading lookup and slope alignment when the live
+			-- feature matrix is no longer available.
+			local dx, dz = Spring.GetVectorFromHeading(entry.heading)
+			item.angle = math.deg(math.atan2(dx, dz))
+			if not FeatureDefs[defID].upright then
+				local nx, ny, nz = Spring.GetGroundNormal(entry.x, entry.z)
+				if ny < 1 then
+					item.tilt, item.axisX, item.axisZ = math.deg(math.acos(ny)), nz, -nx
+				end
+			end
+		end
 	end
 end
 
----@param state PipHistoryView
-local function collectFeatures(state)
-	rocks.count, scenery.count = 0, 0
-	if type(state.CollectFeatures) ~= "function" then
-		return
-	end
-	local known = state:CollectFeatures(frame)
-	local visibleFeatures = Spring.GetVisibleFeatures(-1, 0, false, false)
-	for i = 1, #visibleFeatures do
-		local id = visibleFeatures[i]
-		if not known[id] then
-			collectFeature(Spring.GetFeatureDefID(id), id)
+-- A live feature disappears immediately, but PIP only extends its ledger at
+-- the next tick. Undo pending events back to the preview frame. The first
+-- change after that frame determines whether the feature existed then.
+do
+	local pending, entry = {}, {}
+	---@param state PipHistoryView
+	function detail.collectFeatures(state)
+		rocks.count, scenery.count = 0, 0
+		if type(state.CollectFeatures) ~= "function" or not history then
+			return
 		end
-	end
-	for i = 1, state.featureCount do
-		local entry = state.features[i]
-		collectFeature(entry.defID, nil, entry)
+		local known = state:CollectFeatures(frame)
+		local store = WG.pipHistoryStore ---@type PipHistoryStore?
+		if store then
+			local events = store.pendingEv
+			for i = store.pendingEvN or 0, 1, -1 do
+				local ev = events[i]
+				---@cast ev -nil
+				if
+					(ev[1] == history.FEAT_CREATED or ev[1] == history.FEAT_GONE)
+					and ev[7] > frame
+					and not known[ev[2]]
+				then
+					pending[ev[2]] = ev
+				end
+			end
+		end
+		local visibleFeatures = Spring.GetVisibleFeatures(-1, 0, false, false)
+		for i = 1, #visibleFeatures do
+			local id = visibleFeatures[i]
+			if not known[id] and not pending[id] then
+				collectFeature(Spring.GetFeatureDefID(id), id)
+			end
+		end
+		for id, ev in pairs(pending) do
+			if ev[1] == history.FEAT_GONE then
+				-- Match the position and heading packed by pip_history.lua.
+				entry.x, entry.z = math.floor(ev[4] + 0.5), math.floor(ev[5] + 0.5)
+				entry.heading = ev[6] - 32768
+				collectFeature(ev[3], nil, entry)
+			end
+			pending[id] = nil
+		end
+		for i = 1, state.featureCount do
+			local feature = state.features[i]
+			collectFeature(feature.defID, nil, feature)
+		end
 	end
 end
 
@@ -3742,6 +3785,9 @@ local function drawFeatures(group)
 			gl.FeatureMultMatrix(item.id)
 		else
 			gl.Translate(item.x, item.y, item.z)
+			if item.tilt then
+				gl.Rotate(item.tilt, item.axisX, 0, item.axisZ)
+			end
 			gl.Rotate(item.angle, 0, 1, 0)
 		end
 		gl.FeatureShapeTextures(item.defID, true)
@@ -4194,8 +4240,103 @@ local function drawSpots()
 	gl.Color(1, 1, 1, 1)
 end
 
+-- The scene covers BAR's live commander tags. Keep the recorded anchors
+-- separately because icon-only units reuse the same model slot.
+do
+	local tags = {} ---@type table[]
+	function detail.addCommander(unit, def, params, icon)
+		local n = detail.commanderCount + 1
+		detail.commanderCount = n
+		local tag = tags[n] or {}
+		tags[n] = tag
+		tag.x, tag.y, tag.z = unit.x, unit.y + (icon and 100 or (def.height or unit.height) + 50), unit.z
+		tag.team, tag.params, tag.icon = unit.team, params, icon
+		tag.distance = math.max(150, math.sqrt(unit.distanceSq))
+	end
+
+	local function commanderName(team, params, row)
+		local decoy = params.decoyfor or params.isdecoycommander or params.isscavdecoycommander
+		if params.isscavcommander or params.isscavdecoycommander then
+			return BAR.I18N(decoy and "units.scavDecoyCommanderNameTag" or "units.scavCommanderNameTag")
+		elseif decoy then
+			return BAR.I18N("units.decoyCommanderNameTag")
+		end
+		local ai = Spring.GetGameRulesParam("ainame_" .. team)
+		if ai then
+			return BAR.I18N("ui.playersList.aiName", { name = ai })
+		end
+		local player, name
+		local ids = row and row.ids or Spring.GetPlayerList(team)
+		for _, id in ipairs(ids or {}) do
+			local candidate, active, spec, owner
+			if row then
+				local info = row.players[id]
+				candidate, active, spec, owner = info[1], info[2], info[3], info[4]
+			else
+				candidate, active, spec, owner = Spring.GetPlayerInfo(id, false)
+			end
+			if owner == team then
+				if active and not spec then
+					player, name = id, candidate
+					break
+				elseif not player then
+					player, name = id, candidate
+				end
+			end
+		end
+		return (player and WG.playernames and WG.playernames.getPlayername and WG.playernames.getPlayername(player))
+			or name
+	end
+
+	local function behindTerrain(tag, cx, cy, cz)
+		for i = 1, 4 do
+			local t = i * 0.2
+			if getGroundHeight(cx + (tag.x - cx) * t, cz + (tag.z - cz) * t) > cy + (tag.y - cy) * t + 4 then
+				return true
+			end
+		end
+		return false
+	end
+
+	function detail.drawCommanderNames()
+		if not WG.nametags or frame < 130 or (detail.commanderCount or 0) == 0 or not WG.fonts then
+			return
+		end
+		local font = WG.fonts.getFont(2, 1.2, 0.17, 10)
+		if not font then
+			return
+		end
+		local overlay = WG.rewind3dOverlay ---@type table?
+		local row = overlay and overlay.rosterAt and overlay.rosterAt(frame)
+		local cx, cy, cz = Spring.GetCameraPosition()
+		font:Begin()
+		for i = 1, detail.commanderCount do
+			local tag = tags[i]
+			---@cast tag -nil
+			local x, y, depth = Spring.WorldToScreenCoords(tag.x, tag.y, tag.z)
+			if depth and depth >= 0 and depth < 1 and (tag.icon or not behindTerrain(tag, cx, cy, cz)) then
+				local name = commanderName(tag.team, tag.params, row)
+				if name then
+					-- Match gui_com_nametags.lua's model and strategic-icon scales.
+					local d = tag.distance
+					local size = tag.icon and 15 * 1.9 * math.sqrt(height / 1080) * math.max(0.5, 1 - d / 25000)
+						or 15 * math.max(0.9, math.min(5, (0.5 + d / 1800) * height * 1.22 / d))
+					local r, g, b = Spring.GetTeamColor(tag.team)
+					local o = BAR.Utilities.Color.ColorIsDark(r, g, b) and 1 or 0
+					font:SetTextColor(r, g, b, 1)
+					font:SetOutlineColor(o, o, o, 1)
+					font:Print(name, x, y, size, "co")
+				end
+			end
+		end
+		font:End()
+		gl.Color(1, 1, 1, 1)
+	end
+end
+
 ---@param state PipHistoryView
 local function collectUnits(state)
+	detail.commanderCount = 0
 	local cx, cy, cz = Spring.GetCameraPosition()
 	prepareIcons()
 	local tick = (tab.cached() or poseStore == state.store) and sampleAt(frame - frame % detail.step(frame))
@@ -4269,7 +4410,8 @@ local function collectUnits(state)
 				unit.x, unit.y, unit.z = x, y, z
 				unit.defID, unit.team = defID, state.outTeam[i]
 				unit.anchor = not (def.canFly or def.floatOnWater)
-				unit.normalMap = motion.params(def).normaltex or false
+				local params = motion.params(def)
+				unit.normalMap = params.normaltex or false
 				unit.height = modelHeight(defID, def.radius)
 				unit.seed = (id * 0.61803398875) % 1
 				unit.health = health
@@ -4286,7 +4428,16 @@ local function collectUnits(state)
 				unit.flash = state.flashes and state.flashes[id] or 0
 				local distanceSq = (x - cx) ^ 2 + (y - cy) ^ 2 + (z - cz) ^ 2
 				unit.distanceSq = distanceSq
-				if addIcon(unit, id, def, distanceSq) then
+				local icon = addIcon(unit, id, def, distanceSq)
+				if
+					params.iscommander
+					or params.isdecoycommander
+					or params.isscavcommander
+					or params.isscavdecoycommander
+				then
+					detail.addCommander(unit, def, params, icon)
+				end
+				if icon then
 					count = count - 1
 				else
 					applyPose(unit, id)
@@ -4616,7 +4767,7 @@ end
 local function drawScene(state, program)
 	local count, castShadows = collectUnits(state)
 	detail.visibleCount = count
-	collectFeatures(state)
+	detail.collectFeatures(state)
 	spots.drawPlates(count)
 	drawSpots()
 	gl.Blending(false)
@@ -5040,6 +5191,7 @@ local function presentScene()
 	gl.Blending(true)
 	detail.drawEstimates()
 	drawIcons()
+	detail.drawCommanderNames()
 end
 
 local function clockText(f)
