@@ -1681,6 +1681,120 @@ describe("3D Rewind", function()
 		assert.same({}, drawn)
 	end)
 
+	it("reads Recoil's generated custom params only once per definition across scans and draws", function()
+		local widget, state, _, env = setupAnimation()
+		local def, reads = env.UnitDefs[1], 0
+		def.customParams = nil
+		setmetatable(def, {
+			__index = function(_, key)
+				if key == "customParams" then
+					reads = reads + 1
+					return { normaltex = "test.dds" }
+				end
+			end,
+		})
+		widget:GameFrame(900)
+		state.time = 915
+		widget:GameFrame(915)
+		widget:DrawPreDecals()
+		assert.equal(1, reads)
+	end)
+
+	it("draws lingering death smoke from PIP without reviving expired hits or leaving smoke after a seek", function()
+		local widget, state, graphics = setupAnimation()
+		local smoke, stale = 0, 0
+		state.view.CollectEvents = function(self, f, window)
+			self.deathCount = f >= 852 and f - 852 < window and 1 or 0
+			self.deaths = { { unitID = 77, defID = 1, x = 245, z = 130, frame = 852 } }
+			self.explosionCount = self.deathCount
+			self.explosions = { { x = 12, z = 55, frame = 852, weaponDefID = 3 } }
+		end
+		graphics.Vertex = function(x, y, z)
+			if x == 245 and z == 130 and y > 0 then
+				smoke = smoke + 1
+			elseif x == 12 and z == 55 then
+				stale = stale + 1
+			end
+		end
+		widget:DrawPreDecals()
+		assert.is_true(smoke > 0)
+		assert.equal(0, stale)
+		smoke = 0
+		widget:MousePress(600, 42, 1)
+		widget:MouseRelease()
+		widget:DrawPreDecals()
+		assert.equal(0, smoke)
+	end)
+
+	it("keeps smoke past the PIP death window and does not double it when both sources exist", function()
+		local widget, state, graphics, env = setupAnimation()
+		env.WeaponDefs[4] = { name = "tinyexplosiongeneric", type = "Cannon", damageAreaOfEffect = 12 }
+		state.time = 822
+		widget:VisibleExplosionBatch({ 100, 225, 80, 4, 12 }, 5)
+		state.time = 880
+		widget:VisibleExplosionBatch({ 200, 225, 80, 4, 13 }, 5)
+		state.view.deaths = { { unitID = 13, defID = 1, x = 200, z = 80, frame = 880 } }
+		state.view.deathCount = 1
+		local smoke, age = {}, 0
+		graphics.TexCoord = function(_, _, _, value)
+			age = value or 0
+		end
+		graphics.Vertex = function(x, y)
+			if age >= 12 and age < 13 then
+				assert.is_true(y > 225)
+				smoke[x] = (smoke[x] or 0) + 1
+			end
+		end
+		widget:DrawPreDecals()
+		assert.same({ [100] = 4, [200] = 4 }, smoke)
+	end)
+
+	it("retains a later laser in a sound-triggered salvo with its own muzzle and only one launch sound", function()
+		local widget, state, graphics, env = setupAnimation()
+		local calls, beams = 0, 0
+		env.UnitDefs[1].weapons = { { weaponDef = 6 }, { weaponDef = 3 } }
+		env.WeaponDefs[3] = {
+			type = "BeamLaser",
+			beamburst = true,
+			beamtime = 0.07,
+			beamTTL = 3,
+			soundTrigger = true,
+			salvoSize = 6,
+			salvoDelay = 0.067,
+			fireSound = { { name = "rapid", volume = 1 } },
+		}
+		env.Spring.PlaySoundFile = function(name)
+			if name == "rapid" then
+				calls = calls + 1
+			end
+		end
+		env.Spring.GetUnitWeaponVectors = function(id, slot)
+			assert.equal(12, id)
+			assert.equal(2, slot)
+			assert.is_false(state.dead == true)
+			return state.time == 901 and 40 or 55, 70, 86
+		end
+		state.time = 901
+		widget:VisibleExplosionBatch({ 106, 68, 104, 3, 12 }, 5)
+		state.time = 909
+		widget:VisibleExplosionBatch({ 163, 44, 128, 3, 12 }, 5)
+		state.dead = true
+		graphics.MultiTexCoord = function(idx, dx, dy, dz, _)
+			if idx == 1 and dx == 108 and dy == -26 and dz == 42 then
+				beams = beams + 1
+			end
+		end
+		widget:DrawPreDecals()
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.3)
+		widget:DrawPreDecals()
+		assert.equal(1, calls)
+		assert.equal(1, beams)
+		widget:Update(0.4)
+		widget:DrawPreDecals()
+		assert.equal(1, beams)
+	end)
+
 	it("draws recorded beam hits above ground and discards their glow on seek", function()
 		local widget, state, graphics, env = setupAnimation()
 		env.WeaponDefs[3] = { type = "BeamLaser", beamtime = 0.6, damageAreaOfEffect = 28 }

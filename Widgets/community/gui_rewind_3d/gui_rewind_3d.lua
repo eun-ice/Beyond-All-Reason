@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.13.0",
+		version = "0.14.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -416,7 +416,7 @@ do
 		end
 	end
 
-	-- Positive weapon IDs denote shots, negative IDs denote impacts.
+	-- Positive IDs play shots, negative IDs play hits. Zero marks a silent beam origin.
 	local function append(row, id, x, y, z)
 		local n = row.n
 		if n >= 128 then
@@ -435,6 +435,10 @@ do
 			local key = id * (Game.maxUnits or 65536) + owner
 			local untilFrame = lastShot[key] ---@type number?
 			if untilFrame and untilFrame >= row.frame then
+				-- soundTrigger groups an entire salvo, including separately aimed beams.
+				if w.type == "BeamLaser" and w.beamburst then
+					append(row, 0, x, y, z)
+				end
 				return
 			end
 			local span = w.type == "BeamLaser" and (w.beamtime or 0) or 0
@@ -456,6 +460,37 @@ do
 		end
 	end
 
+	-- Cache weapon slots by definition. Muzzle positions are read only at fire time.
+	local mounts = {}
+	local function muzzle(owner, id)
+		if Spring.GetUnitWeaponVectors then
+			local defID = Spring.GetUnitDefID(owner)
+			local def = defID and UnitDefs[defID]
+			if def then
+				local indices = mounts[defID]
+				if not indices then
+					indices = {}
+					for i, weapon in ipairs(def.weapons or {}) do
+						if weapon.weaponDef then
+							indices[weapon.weaponDef] = i
+						end
+					end
+					mounts[defID] = indices
+				end
+				if indices[id] then
+					local x, y, z = Spring.GetUnitWeaponVectors(owner, indices[id])
+					if x then
+						return x, y, z
+					end
+				end
+			end
+		end
+		local x, y, z = Spring.GetUnitPosition(owner)
+		if x then
+			return x, y + 16, z
+		end
+	end
+
 	function widget:VisibleExplosionBatch(events, count)
 		local row = recordFrame()
 		if not row then
@@ -466,8 +501,8 @@ do
 			local w = WeaponDefs[id] ---@type { type: string }?
 			if w then
 				-- Instant beams don't have a separate barrel-fire callback.
-				if owner and owner >= 0 and w.type == "BeamLaser" then
-					local ox, oy, oz = Spring.GetUnitPosition(owner)
+				if owner and owner >= 0 and w.type == "BeamLaser" and row.n <= 120 then
+					local ox, oy, oz = muzzle(owner, id)
 					if ox then
 						shot(row, id, owner, ox, oy, oz)
 					end
@@ -618,7 +653,7 @@ do
 
 	local budget = 0
 	local function weapon(id, x, y, z)
-		if budget == 0 or not muted.snd_volbattle or not isSphereInView(x, y, z, 240) then
+		if id == 0 or budget == 0 or not muted.snd_volbattle or not isSphereInView(x, y, z, 240) then
 			return
 		end
 		local sample = weaponSample(id, id < 0 and y <= 0 and getGroundHeight(x, z) < 0)
@@ -727,6 +762,20 @@ local motion = {
 	scratch = {},
 	pieceNames = { "turret", "aimy1", "torso", "aimy", "head" },
 }
+
+-- Recoil materializes a new table for each customParams read. Share one
+-- immutable snapshot per definition across recording and rendering.
+do
+	local params = {}
+	function motion.params(def)
+		local cached = params[def]
+		if not cached then
+			cached = def.customParams
+			params[def] = cached
+		end
+		return cached
+	end
+end
 
 local function close()
 	local overlay = WG.rewind3dOverlay ---@type table?
@@ -1034,7 +1083,7 @@ local function createEffectShader()
 			#version 150 compatibility
 			out vec2 uv;
 			out vec4 tint;
-			out float age;
+			flat out float age;
 			void main() {
 				vec4 point = gl_ModelViewMatrix * gl_Vertex;
 				uv = gl_MultiTexCoord0.xy;
@@ -1056,8 +1105,19 @@ local function createEffectShader()
 			#version 150 compatibility
 			in vec2 uv;
 			in vec4 tint;
-			in float age;
+			flat in float age;
 			out vec4 color;
+			float hashCloud(vec2 p) {
+				vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+				q += dot(q, q.yzx + 33.33);
+				return fract((q.x + q.y) * q.z);
+			}
+			float cloud(vec2 p) {
+				vec2 i = floor(p), f = fract(p);
+				f = f*f*(3.0-2.0*f);
+				return mix(mix(hashCloud(i), hashCloud(i+vec2(1,0)), f.x),
+				           mix(hashCloud(i+vec2(0,1)), hashCloud(i+vec2(1)), f.x), f.y);
+			}
 			void main() {
 				if (age < 0.0) {
 					if (age == -4.0) {
@@ -1072,7 +1132,12 @@ local function createEffectShader()
 					}
 					float core = exp(-85.0 * uv.y * uv.y);
 					float halo = exp(-5.0 * uv.y * uv.y);
-					float fade = age < -1.0 ? 0.12 + 0.88 * uv.x * uv.x : 1.0;
+					if (age == -1.0) {
+						vec3 hot = min(vec3(1.0),tint.rgb + 0.4);
+						color = vec4((hot*core + tint.rgb*halo) * tint.a, 0.0);
+						return;
+					}
+					float fade = 0.12 + 0.88 * uv.x * uv.x;
 					color = vec4((vec3(core) + tint.rgb * halo) * tint.a * fade, 0.0);
 					return;
 				}
@@ -1091,6 +1156,19 @@ local function createEffectShader()
 				if (age > 16.0) {
 					float r = dot(uv, uv);
 					color = vec4(tint.rgb * (0.32 * exp(-5.0 * r) + 0.94 * exp(-68.0 * r)) * tint.a, 0.0);
+					return;
+				}
+				if (age > 11.5) {
+					float t = age - 12.0;
+					vec2 p = uv*3.8 + vec2(tint.r*79.0, t*-1.8);
+					float billow = 0.55*cloud(p) + 0.3*cloud(p*2.3+t) + 0.15*cloud(6.2*p);
+					vec2 drift = vec2(tint.r-0.5, 0.38);
+					float r = min(length(uv),length(uv-drift)+0.18) + (0.5-billow)*0.56;
+					float mask = 1.0-smoothstep(0.38,0.76,r);
+					float alpha = mask*(0.61+0.37*billow)*(1.0-smoothstep(0.57,1.0,t));
+					vec3 ash = vec3(0.19,0.18,0.175) + 0.24*billow + 0.045*uv.y;
+					vec3 flame = vec3(1.1,0.5,0.16)*max(0.0,1.0-6.2*t)*mask*mask;
+					color = vec4((ash+flame)*alpha,alpha);
 					return;
 				}
 				if (age > 1.0) {
@@ -1185,7 +1263,7 @@ end
 
 -- Accessing WeaponDef.visuals builds a Lua table in Recoil. Read it once
 -- per weapon instead of allocating one per projectile on every draw.
-motion.visuals = {}
+motion.visuals, motion.widths = {}, {}
 function motion.style(id)
 	if not id then
 		return
@@ -1195,6 +1273,12 @@ function motion.style(id)
 		local weapon = WeaponDefs[id]
 		style = weapon and weapon.visuals or false
 		motion.visuals[id] = style
+		if weapon and weapon.type == "BeamLaser" then
+			-- BAR hides the engine beam and passes its original width to the GL4 gadget.
+			local params = weapon.customParams
+			local width = tonumber(params and params.beam_thickness_orig) or (style and style.thickness) or 3
+			motion.widths[id] = math.max(2.0, math.min(10.0, width * 1.05))
+		end
 	end
 	return style
 end
@@ -1214,14 +1298,16 @@ function motion.drawFire(store)
 					local size = impactSize(-id)
 					-- Instant beams record their origin immediately before the hit.
 					local span = 0 ---@type number
-					if i > 4 and row[i - 4] == -id then
-						local weapon = WeaponDefs[-id]
-						if weapon and weapon.type == "BeamLaser" then
-							span = math.max(5, (weapon.beamtime or 0) * fps)
+					local weapon = WeaponDefs[-id]
+					local laser = weapon and weapon.type == "BeamLaser" and weapon
+					if laser and i > 4 and (row[i - 4] == -id or row[i - 4] == 0) then
+						span = math.max(5, (laser.beamTTL or 0) + 2)
+						if not laser.beamburst then
+							span = math.max(span, (laser.beamtime or 0) * fps)
 						end
 					end
 					if age < span then
-						local ox, oy, oz = row[i - 3], row[i - 2] + 16, row[i - 1]
+						local ox, oy, oz = row[i - 3], row[i - 2], row[i - 1]
 						local reach = math.sqrt((x - ox) ^ 2 + (y - oy) ^ 2 + (z - oz) ^ 2) * 0.5
 						if isSphereInView((x + ox) * 0.5, (y + oy) * 0.5, (z + oz) * 0.5, reach) then
 							local style = motion.style(-id)
@@ -1231,23 +1317,31 @@ function motion.drawFire(store)
 								style and style.colorB or 0.05,
 								math.min(1, (span - age) / 3)
 							)
-							streak(ox, oy, oz, x, y, z, 5, -1)
+							streak(ox, oy, oz, x, y, z, motion.widths[-id] or 5, -1)
 							budget = budget - 1
 						end
 					end
-					local life = math.min(45, 26 + size * 0.65)
+					-- Rapid low-calibre hits fade before the next burst.
+					local small = weapon and (weapon.damageAreaOfEffect or 32) < 8
+					local life = laser and 7 or small and 12 or math.min(45, 26 + size * 0.65)
 					if age < life and isSphereInView(x, y, z, size * 2) then
 						local t = age / life
-						impact(x, y + size * (0.18 + 0.85 * t), z, size * (0.94 + 1.3 * t), t)
+						impact(
+							x,
+							y + size * (0.18 + 0.85 * t),
+							z,
+							size * (laser and 0.4 or small and 0.55 or 0.94 + 1.3 * t),
+							t
+						)
 						budget = budget - 1
-						if age < 9 then
+						if not laser and not small and age < 9 then
 							gl.Color(1, 0.62, 0.28, 1 - age / 9)
 							impact(x, y + size * 0.32, z, size * 3, 20)
 							budget = budget - 1
 						end
 					end
-				elseif age < 4 and isSphereInView(x, y, z, 36) then
-					gl.Color(1, 0.75, 0.4, 1 - age / 4)
+				elseif id > 0 and age < 4 and isSphereInView(x, y, z, 36) then
+					gl.Color(1, 0.75, 0.4, 0.65 * (1 - age / 4))
 					impact(x, y, z, math.min(42, impactSize(id) * 1.5), 20)
 					budget = budget - 1
 				end
@@ -1260,30 +1354,97 @@ function motion.drawFire(store)
 	return 160 - budget
 end
 
--- PIP and the audio ring can describe the same impact. Preserve the PIP
--- fallback when a batch exceeded the audio cap or predates the ring.
+-- BAR reports standard unit explosions in the sound ring with exact altitude.
+-- Use PIP's shorter, planar death record only when that event is missing.
+motion.plumes = {} ---@type table<integer,number|false>
+---@param id integer Negative weapon ID from an impact in the audio log
+---@return number|false
+function motion.plumeSize(id)
+	local size = motion.plumes[id] ---@type number|false|nil
+	if size == nil then
+		local w = WeaponDefs[-id]
+		if w and w.name and w.name:find("explosiongeneric", 1, true) then
+			size = math.min(96.0, 14 + (w.damageAreaOfEffect or 12) * 0.65)
+		else
+			size = false
+		end
+		motion.plumes[id] = size
+	end
+	return size
+end
+
+-- PIP and the audio ring can describe the same impact. Death records
+-- lack a weapon ID, so match a unit explosion at the recorded position.
 function motion.hasHit(store, hit)
 	local row = audio.events(store, hit.frame)
 	if row then
 		for i = 1, row.n, 4 do
-			if row[i] == -hit.weaponDefID and math.abs(row[i + 1] - hit.x) < 2 and math.abs(row[i + 3] - hit.z) < 2 then
-				return true
+			local id = row[i]
+			if id < 0 and math.abs(row[i + 1] - hit.x) < 2 and math.abs(row[i + 3] - hit.z) < 2 then
+				if hit.weaponDefID == -id or (not hit.weaponDefID and motion.plumeSize(id)) then
+					return true
+				end
 			end
 		end
 	end
 	return false
 end
 
+function motion.smoke(x, y, z, size, t)
+	y = y + size * (0.3 + 1.8 * t)
+	local radius = size * (0.72 + math.sqrt(t) * 1.25)
+	if isSphereInView(x, y, z, radius) then
+		-- Derive the seed from the recorded position for stable backwards playback.
+		gl.Color((x * 0.618034 + z * 0.317) % 1, 0, 0, 1)
+		impact(x, y, z, radius, 12 + t)
+		return 1
+	end
+	return 0
+end
+
+---@param state PipHistoryView
+function motion.drawSmoke(state)
+	local count = 0
+	local now = math.floor(frame)
+	for f = now, now - 109, -1 do
+		local row = audio.events(state.store, f)
+		if row then
+			for i = 1, row.n, 4 do
+				local size = row[i] < 0 and motion.plumeSize(row[i])
+				if size then
+					count = count + motion.smoke(row[i + 1], row[i + 2], row[i + 3], size, (frame - f) / 110)
+					if count >= 64 then
+						return count
+					end
+				end
+			end
+		end
+	end
+	for i = state.deathCount or 0, 1, -1 do
+		local d = state.deaths[i]
+		local t = (frame - d.frame) / 75
+		local def = UnitDefs[d.defID] ---@type {radius:number, isFeature:boolean?}?
+		if t >= 0 and t < 1 and def and not def.isFeature and not motion.hasHit(state.store, d) then
+			local size = math.min(96.0, 14 + def.radius * 0.92)
+			count = count + motion.smoke(d.x, getGroundHeight(d.x, d.z), d.z, size, t)
+			if count >= 64 then
+				break
+			end
+		end
+	end
+	return count
+end
+
 ---@param state PipHistoryView
 local function drawEffects(state)
 	-- Bound the immediate-mode work in large battles. Only visible effects count.
-	local budget = 384 - motion.drawFire(state.store) ---@type number
+	local budget = 384 - motion.drawSmoke(state) - motion.drawFire(state.store) ---@type number
 	for i = state.explosionCount or 0, 1, -1 do
 		local hit = state.explosions[i]
 		local age = (frame - hit.frame) / 24
 		local size = impactSize(hit.weaponDefID)
 		local y = getGroundHeight(hit.x, hit.z) + size * (0.25 + 0.8 * age)
-		if isSphereInView(hit.x, y, hit.z, size) and not motion.hasHit(state.store, hit) then
+		if age >= 0 and age < 1 and isSphereInView(hit.x, y, hit.z, size) and not motion.hasHit(state.store, hit) then
 			impact(hit.x, y, hit.z, size * (0.55 + age * 0.75), age)
 			budget = budget - 1
 			if budget <= 0 then
@@ -1307,7 +1468,7 @@ local function drawEffects(state)
 					style and style.colorB or 0.05,
 					fade
 				)
-				local thickness = math.max(3.0, math.min(10.0, (style and style.thickness or 3) * 1.5))
+				local thickness = motion.widths[beam.weaponDefID] or 5
 				streak(beam.ox, y, beam.oz, beam.tx, ty, beam.tz, thickness, -1)
 				budget = budget - 1
 				if budget <= 0 then
@@ -1976,7 +2137,7 @@ local function cacheModel(id, defID)
 		local name = names[i]:lower()
 		parents[name] = info.parent and info.parent:lower()
 		-- COB hides the baked awards by default. Piece matrices have no visibility bit.
-		local award = def.customParams.iscommander
+		local award = motion.params(def).iscommander
 			and (name == "crown" or name == "medalgold" or name == "medalsilver" or name == "medalbronze")
 		local empty = info.isEmpty or info.empty or award
 		-- An empty aiming pivot is still recorded: the pieces it carries turn around it.
@@ -2016,7 +2177,7 @@ local function cacheModel(id, defID)
 		if model.rotor and model.cradle and not model.vertical then
 			model.aim = { root = model.cradle, members = { model.cradle, model.rotor } }
 		end
-	elseif def.customParams.solar and slots.fan and slots.d1 then
+	elseif motion.params(def).solar and slots.fan and slots.d1 then
 		model.fan, model.door = slots.fan, slots.d1
 	end
 	local root = aimName and slots[aimName]
@@ -2101,7 +2262,7 @@ local function closer(a, b)
 end
 
 function motion.hasDoors(def)
-	return def.customParams.solar
+	return motion.params(def).solar
 		or def.isFactory
 		or def.onOffable
 		or (def.isBuilding and (def.armoredMultiple or 1) < 1)
@@ -2177,7 +2338,7 @@ local function selectUnits(store)
 		local defID = store.tDef[id]
 		local def = UnitDefs[defID] ---@type RewindUnitDef?
 		local x, z = xs[id], zs[id]
-		if def and def.customParams.shield_radius then
+		if def and motion.params(def).shield_radius then
 			generators[id] = defID
 		end
 		if def and (def.buildSpeed or 0) > 0 then
@@ -2425,7 +2586,8 @@ function motion.record(store, f)
 			end
 			local weaponCount = weapons[defID]
 			if not weaponCount then
-				weaponCount = def.canAttack and def.weapons and math.min(#def.weapons, 3) or 0
+				local list = def.canAttack and def.weapons
+				weaponCount = list and math.min(#list, 3) or 0
 				weapons[defID] = weaponCount
 			end
 			local x, z = xs[id], zs[id]
@@ -2594,7 +2756,7 @@ function widget:GameFrame(f)
 	for id, defID in pairs(generators) do
 		if Spring.GetUnitDefID(id) == defID then
 			local enabled, power = Spring.GetUnitShieldState(id)
-			local capacity = tonumber(UnitDefs[defID].customParams.shield_power)
+			local capacity = tonumber(motion.params(UnitDefs[defID]).shield_power)
 			if enabled and enabled ~= 0 and power and capacity and capacity > 0 then
 				tick.cost = tick.cost + 80
 				tick.charge[id] = math.max(0, math.min(1, power / capacity))
@@ -3565,7 +3727,7 @@ local shieldCount = 0
 
 ---@param def RewindUnitDef
 local function addShield(x, y, z, def, charge)
-	local params = def.customParams
+	local params = motion.params(def)
 	local radius = tonumber(params.shield_radius)
 	local offset = tonumber(params.shield_emit_height) or 0
 	if not radius or not isSphereInView(x, y + offset, z, radius) then
@@ -3675,7 +3837,7 @@ function spots.plate(defID)
 	end
 	spots.plates[defID] = false
 	local def = UnitDefs[defID] ---@type RewindUnitDef
-	local cp = def.customParams
+	local cp = motion.params(def)
 	local path = cp.buildinggrounddecaltype
 	local x, z = tonumber(cp.buildinggrounddecalsizex), tonumber(cp.buildinggrounddecalsizey)
 	if not path or not x or not z or cp.usebuildinggrounddecal == "0" then
@@ -3857,7 +4019,7 @@ local function collectUnits(state)
 				unit.x, unit.y, unit.z = x, y, z
 				unit.defID, unit.team = defID, state.outTeam[i]
 				unit.anchor = not (def.canFly or def.floatOnWater)
-				unit.normalMap = def.customParams.normaltex or false
+				unit.normalMap = motion.params(def).normaltex or false
 				unit.height = modelHeight(defID, def.radius)
 				unit.seed = (id * 0.61803398875) % 1
 				unit.health = health
@@ -4112,7 +4274,11 @@ local function drawBars(count, baseSize, baseHeight, variable, atlas)
 		local unit = visibleUnits[i]
 		---@cast unit -nil
 		local def = UnitDefs[unit.defID] ---@type RewindUnitDef
-		if unit.distanceSq < 3800 ^ 2 and not def.customParams.nohealthbars and (unit.health > 0 or unit.build < 1) then
+		if
+			unit.distanceSq < 3800 ^ 2
+			and not motion.params(def).nohealthbars
+			and (unit.health > 0 or unit.build < 1)
+		then
 			local building = unit.build > 0 and unit.build < 1
 			local hurt = unit.health > 0 and unit.health < 0.99 and (not building or unit.health < unit.build - 0.03)
 			local shield = unit.charge and unit.charge < 0.99
@@ -4480,7 +4646,7 @@ function widget:DrawPreDecals()
 			return
 		end
 		if type(view.CollectEvents) == "function" then
-			view:CollectEvents(frame, 24, 10, 0)
+			view:CollectEvents(frame, 75, 10, 0)
 		end
 		if type(view.CollectProjectiles) == "function" then
 			view:CollectProjectiles(frame)
@@ -4681,12 +4847,13 @@ local function unitValues(id)
 		if not def then
 			return
 		end
-		local group = def.customParams.unitgroup
-		local armed = def.weapons and #def.weapons > 0
+		local group = motion.params(def).unitgroup
+		local weapons = def.weapons
+		local armed = weapons and #weapons > 0
 		local mobile = (def.speed or 0) > 0
 		values = {
 			build = def.canAssist and def.buildSpeed or 0,
-			army = armed and mobile and not def.customParams.iscommander and def.metalCost or 0,
+			army = armed and mobile and not motion.params(def).iscommander and def.metalCost or 0,
 			defense = armed and not mobile and def.metalCost or 0,
 			economy = (group == "metal" or group == "energy") and def.metalCost or 0,
 		}
