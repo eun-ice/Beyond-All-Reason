@@ -555,7 +555,14 @@ end
 local function triangles(v, indices)
 	for i = 1, #indices do
 		local j = indices[i] * 8
-		gl.Normal(v[j + 4], v[j + 5], v[j + 6])
+		local x, y, z = v[j + 4], v[j + 5], v[j + 6]
+		-- Match Recoil's S3O loader. A NaN or infinite normal would abort
+		-- the display list for the entire piece in gl.Normal.
+		if x * x + y * y + z * z < math.huge then
+			gl.Normal(x, y, z)
+		else
+			gl.Normal(0, 0, 0)
+		end
 		gl.TexCoord(v[j + 7], v[j + 8])
 		gl.Vertex(v[j + 1], v[j + 2], v[j + 3])
 	end

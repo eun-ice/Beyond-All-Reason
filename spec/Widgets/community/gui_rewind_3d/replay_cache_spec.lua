@@ -140,8 +140,7 @@ it("indexes newly flushed replay details without reopening and seeks past 16 MiB
 	assert.equal(32 * 1024 * 1024 + 57, pos)
 end)
 
-it("reads only bounded triangle meshes from the game archive for missing active models", function()
-	local api = library()
+local function triangleMesh()
 	local function u(n)
 		return string.char(n, 0, 0, 0)
 	end
@@ -163,12 +162,54 @@ it("reads only bounded triangle meshes from the game archive for missing active 
 		.. u(0)
 		.. u(1)
 		.. u(2)
+	return data
+end
+
+it("reads only bounded triangle meshes from the game archive for missing active models", function()
+	local api = library()
+	local data = triangleMesh()
 	local pieces = api.meshes(data)
 	assert.same({ 0, 1, 2 }, pieces.fan.indices)
 	assert.has_error(function()
 		api.meshes(data:sub(1, -2))
 	end)
 	assert.has_error(function()
-		api.meshes(data:sub(1, -5) .. u(3))
+		api.meshes(data:sub(1, -5) .. string.char(3, 0, 0, 0))
 	end)
+end)
+
+it("handles non-finite S3O normals when drawing models before their first spawn", function()
+	local normals = {}
+	local function call(fn, ...)
+		fn(...)
+		return 1
+	end
+	local env = SpecEnv.new({
+		VFS = {
+			LoadFile = triangleMesh,
+			UnpackF32 = function()
+				return { 0, 0, 0, 0 / 0, 0, 1, 0, 0, 1, 0, 0, 0, math.huge, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0 }
+			end,
+		},
+		Spring = {
+			GetModelPieceList = function()
+				return { "fan" }
+			end,
+		},
+		GL = { TRIANGLES = 4 },
+		gl = {
+			CreateList = call,
+			BeginEnd = function(_, fn, ...)
+				fn(...)
+			end,
+			Normal = function(x, y, z)
+				normals[#normals + 1] = { x, y, z }
+			end,
+			TexCoord = function() end,
+			Vertex = function() end,
+		},
+	})
+	local api = SpecEnv.include(env, "Widgets/community/gui_rewind_3d/include/replay_cache.lua")
+	assert.is_table(api.model("test.s3o", 1))
+	assert.same({ { 0, 0, 0 }, { 0, 0, 0 }, { 0, 1, 0 } }, normals)
 end)

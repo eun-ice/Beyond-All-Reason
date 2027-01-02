@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.22.0",
+		version = "0.22.1",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -3462,7 +3462,7 @@ local function createGroundShader()
 				float depth = texture(depthTex, uv).r;
 				gl_FragDepth = depth;
 				if (heightPass == 2) {
-					// Only the empty background may come from the later map-edge pass.
+					// Keep the sky and map extension behind the playable terrain.
 					if (depth >= 1.0) discard;
 					return;
 				}
@@ -5080,7 +5080,9 @@ function tab.captureEdge()
 	if not captured or not scene or not groundDepth or not groundShader or not fullView() then
 		return
 	end
-	gl.DepthTest(false)
+	-- The engine's vertical map skirt already wrote depth before DrawPreDecals.
+	-- Keep the closer mirrored terrain where it now covers that skirt.
+	gl.DepthTest(GL.LEQUAL)
 	gl.DepthMask(false)
 	gl.Blending(false)
 	gl.UseShader(groundShader)
@@ -5092,6 +5094,7 @@ function tab.captureEdge()
 	gl.Texture(0, false)
 	gl.UniformInt(uniforms.heightPass, 0)
 	gl.UseShader(0)
+	gl.DepthTest(false)
 	gl.Blending(true)
 	gl.CopyToTexture(scene, 0, 0, vpx, vpy, width, height)
 end

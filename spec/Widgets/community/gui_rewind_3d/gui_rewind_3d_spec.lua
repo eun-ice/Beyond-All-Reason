@@ -1677,7 +1677,17 @@ describe("3D Rewind", function()
 		widget:DrawPreDecals()
 		assert.is_function(overlay.captureEdge)
 		local before = copies
+		local depth, drawn
+		env.GL.LEQUAL = 0x0203
+		graphics.DepthTest = function(value)
+			depth = value
+		end
+		graphics.TexRect = function()
+			drawn = depth
+		end
 		overlay.captureEdge()
+		assert.equal(env.GL.LEQUAL, drawn)
+		assert.is_false(depth)
 		assert.equal(before + 1, copies)
 	end)
 
