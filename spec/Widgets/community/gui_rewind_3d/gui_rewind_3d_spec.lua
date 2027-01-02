@@ -739,6 +739,61 @@ describe("3D Rewind", function()
 		assert.is_true(widget:IsAbove(600, 40))
 	end)
 
+	it("binds each model once per pass while keeping individual transforms and team colors", function()
+		local recording = {
+			outCount = 3,
+			outId = { 12, 14, 15 },
+			outDef = { 1, 2, 1 },
+			outTeam = { 3, 4, 5 },
+			outFlags = { 0, 0, 0 },
+			outX = { 50, 80, 100 },
+			outZ = { 80, 100, 110 },
+			uVX = {},
+			uVZ = {},
+			Materialize = function()
+				return true
+			end,
+		}
+		local binds, drawn, current, x, color = {}, {}, nil, nil, nil
+		local widget = setupViewer(recording, function(env)
+			env.UnitDefs[2] = { radius = 30, isBuilding = true, customParams = {} }
+			env.Spring.GetTeamColor = function(team)
+				return team / 10, 0, 0
+			end
+			env.gl.Uniform = function(name, r)
+				if name == "team" then
+					color = r
+				end
+			end
+			env.gl.Translate = function(px)
+				x = px
+			end
+			env.gl.UnitShapeTextures = function(id, enable)
+				if enable then
+					assert.is_nil(current)
+					current = id
+					binds[id] = (binds[id] or 0) + 1
+				else
+					assert.equal(current, id)
+					current = nil
+				end
+			end
+			env.gl.UnitShape = function(id, team)
+				assert.equal(id, current)
+				drawn[team] = { id, x, color }
+			end
+		end)
+		widget:DrawPreDecals()
+		assert.same({ 1, 1 }, binds)
+		assert.is_nil(current)
+		assert.same({ [3] = { 1, 50, 0.3 }, [4] = { 2, 80, 0.4 }, [5] = { 1, 100, 0.5 } }, drawn)
+		recording.outCount = 1
+		binds, drawn = {}, {}
+		widget:DrawPreDecals()
+		assert.same({ 1 }, binds)
+		assert.same({ [3] = { 1, 50, 0.3 } }, drawn)
+	end)
+
 	it("uses historical teams and definition icons at strategic zoom, falling back when zoomed in", function()
 		local zoom = 6000
 		local recording = {
@@ -803,6 +858,57 @@ describe("3D Rewind", function()
 		widget:DrawScreen()
 		assert.same({}, state.drawn)
 		assert.same({ 1, 2 }, state.shapes)
+	end)
+
+	it("only drops icon-covered models in a large army at strategic zoom", function()
+		local zoom = 4000
+		local recording = {
+			outCount = 2,
+			outId = { 1, 2 },
+			outDef = { 1, 2 },
+			outTeam = { 3, 4 },
+			outFlags = { 0, 0 },
+			outX = { 50, 80 },
+			outZ = { 80, 100 },
+			uVX = {},
+			uVZ = {},
+			Materialize = function()
+				return true
+			end,
+		}
+		local drawn = {}
+		local widget = setupViewer(recording, function(env)
+			env.UnitDefs[1].radius = 34
+			env.UnitDefs[2] = { radius = 70, isBuilding = true, customParams = {} }
+			env.Spring.GetCameraPosition = function()
+				return 0, zoom, 0
+			end
+			env.Spring.GetIconData = function()
+				return { size = 1, atlasTexCoords = { atlasIndex = 0 } }
+			end
+			env.gl.GetMatrixData = function()
+				return 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, zoom
+			end
+			env.gl.TextureInfo = function()
+				return { xsize = 512 }
+			end
+			env.gl.UnitShape = function(id)
+				drawn[#drawn + 1] = id
+			end
+		end)
+		widget:DrawPreDecals()
+		assert.same({ 1, 2 }, drawn)
+		drawn = {}
+		for i = 3, 2000 do
+			recording.outId[i], recording.outDef[i], recording.outFlags[i] = i, 1, 1
+		end
+		recording.outCount = 2000
+		zoom = 4001
+		widget:DrawPreDecals()
+		assert.same({ 2 }, drawn)
+		drawn, zoom = {}, 500
+		widget:DrawPreDecals()
+		assert.same({ 1, 2 }, drawn)
 	end)
 
 	it("replays filtered chat at its game time without forwarding or saving private lines", function()
@@ -2738,6 +2844,49 @@ describe("independent replay and preview speeds", function()
 		w:MousePress(liveX, 48, 1)
 		assert.equal(2, map.speed)
 		assert.is_false(map.paused)
+	end)
+
+	it("backs off prebuffer during sustained slow playback and recovers without changing the preview", function()
+		local w, map = viewer(true)
+		w:MousePress(playX, 48, 1)
+		w:MousePress(fastX, 48, 1)
+		w:Update(0.2)
+		assert.equal(10, map.speed)
+		for _ = 1, 9 do
+			w:Update(0.1)
+		end
+		assert.is_true(map.speed < 10 and map.speed > 1)
+		assert.near(933, map.frame, 0.001)
+		local reduced = assert(tonumber(map.speed))
+		for _ = 1, 100 do
+			w:Update(1 / 60)
+		end
+		assert.is_true(map.speed > reduced)
+		w:MousePress(playX, 48, 1)
+		w:Update(0.1)
+		assert.equal(10, map.speed)
+		w:MousePress(fastX, 48, 1)
+		assert.equal(2, map.speed)
+		assert.is_true(map.paused)
+	end)
+
+	it("restores the original speed after throttling but respects a manual override", function()
+		for _, manual in ipairs({ false, true }) do
+			local w, map = viewer(true)
+			w:MousePress(playX, 48, 1)
+			w:MousePress(fastX, 48, 1)
+			for _ = 1, 10 do
+				w:Update(0.1)
+			end
+			assert.is_true(map.speed < 10)
+			if manual then
+				map.speed = 7
+				w:Update(0.1)
+			end
+			w:KeyPress(27)
+			assert.equal(manual and 7 or 2, map.speed)
+			assert.equal(not manual, map.paused)
+		end
 	end)
 
 	it("keeps a manual speed change and restores paused playback on Esc", function()

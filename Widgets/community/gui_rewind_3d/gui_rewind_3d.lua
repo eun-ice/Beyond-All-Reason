@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.22.1",
+		version = "0.23.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -249,7 +249,7 @@ function tab.stopFastForward()
 	end
 	tab.fast = nil
 	local speed = Spring.GetGameSpeed()
-	if speed == 10 or (not saved.started and speed == saved.speed) then
+	if speed == saved.target or (not saved.started and speed == saved.speed) then
 		Spring.SendCommands("setspeed " .. saved.speed)
 		if saved.paused then
 			Spring.SendCommands("pause 1")
@@ -264,26 +264,59 @@ function tab.fastForward()
 	end
 	local speed = Spring.GetGameSpeed()
 	local _, _, paused = Spring.GetGameState()
-	tab.fast = { speed = speed, paused = paused }
+	tab.fast = { speed = speed, paused = paused, target = 10, elapsed = 0, frames = 0 }
 	Spring.SendCommands("setspeed 10")
 	if paused then
 		Spring.SendCommands("pause 0")
 	end
 end
 
-function tab.checkSpeed()
-	if not tab.fast then
+function tab.checkSpeed(dt)
+	local fast = tab.fast
+	if not fast then
 		return
 	end
 	local speed = Spring.GetGameSpeed()
 	local _, _, paused = Spring.GetGameState()
-	if speed == 10 and not paused then
-		tab.fast.started = true
-	elseif speed ~= 10 and (tab.fast.started or speed ~= tab.fast.speed) then
+	if speed ~= fast.target then
 		-- Respect a manual override from BAR's speed buttons.
-		tab.fast = nil
-	elseif tab.fast.started and paused then
-		tab.stopFastForward()
+		if fast.started or speed ~= fast.speed then
+			tab.fast = nil
+		end
+		return
+	elseif paused then
+		if fast.started then
+			tab.stopFastForward()
+		end
+		return
+	end
+	fast.started = true
+
+	-- Simulation competes with drawing on the main thread. Average several
+	-- frames so one seek cannot slow prebuffer. Leave headroom before ramping
+	-- back up, and always build history faster than the preview consumes it.
+	local target = fast.target
+	if tab.waiting or rate == 0 then
+		target = 10
+		fast.frames, fast.elapsed = 0, 0
+	elseif dt > 0 then
+		fast.elapsed = fast.elapsed + dt
+		fast.frames = fast.frames + 1
+		local minimum = math.max(2, math.ceil(rate + 1))
+		if fast.frames >= 6 and fast.elapsed >= 0.75 then
+			local hz = fast.frames / fast.elapsed
+			if hz < 24 then
+				target = math.floor(target * hz / 28)
+			elseif hz > 36 then
+				target = math.min(10, target + 1)
+			end
+			fast.frames, fast.elapsed = 0, 0
+		end
+		target = math.max(minimum, target)
+	end
+	if target ~= fast.target then
+		fast.target = target
+		Spring.SendCommands("setspeed " .. target)
 	end
 end
 
@@ -3101,9 +3134,11 @@ local function drawNano(base)
 	end
 end
 
-local function poseAt(id, f)
-	local tick = sampleAt(f)
-	return tick and tick[id]
+-- Resolve the two interpolation intervals once per scene. Disk history and
+-- sparse door animations use the coarser pair even on a fine PIP tick.
+local function poseWindow(step)
+	local f = math.floor(frame / step) * step
+	return { step = step, frame = f, first = sampleAt(f), last = sampleAt(f + step) }
 end
 
 ---@class (private) RewindPose
@@ -3155,34 +3190,28 @@ function detail.cachedModel(defID, pose)
 end
 
 ---@param unit RewindModel
-local function applyPose(unit, id)
+local function applyPose(unit, id, poses, doors, disk)
 	unit.lists = nil
 	local model = models[unit.defID]
-	if not tab.cached() and (not model or not poseStore or poseStore ~= WG.pipHistoryStore) then
+	if not poses or (not disk and not model) then
 		return
 	end
-	local step = tab.cached() and motion.step or detail.step(frame)
-	local f = math.floor(frame / step) * step
-	local from, to = poseAt(id, f), poseAt(id, f + step)
-	if
-		step < motion.step
-		and (not from or (not to and f % motion.step == 0))
-		and motion.hasDoors(UnitDefs[unit.defID])
-	then
-		step = motion.step
-		f = math.floor(frame / step) * step
-		from, to = poseAt(id, f), poseAt(id, f + step)
+	local step, f = poses.step, poses.frame
+	local from, to = poses.first and poses.first[id], poses.last and poses.last[id]
+	if doors and (not from or (not to and f % motion.step == 0)) and motion.hasDoors(UnitDefs[unit.defID]) then
+		step, f = doors.step, doors.frame
+		from, to = doors.first and doors.first[id], doors.last and doors.last[id]
 	end
 	if not from then
 		return
 	end
-	if not model and tab.cached() then
+	if not model and disk then
 		model = detail.cachedModel(unit.defID, from)
 	end
-	if not model or tab.cached() and #from < 10 + #model.lists * 16 then
+	if not model or disk and #from < 10 + #model.lists * 16 then
 		return
 	end
-	if tab.cached() and to and #to < #model.lists * 16 + 10 then
+	if disk and to and #to < #model.lists * 16 + 10 then
 		to = nil
 	end
 	if unit.from ~= from or unit.to ~= to then
@@ -3679,7 +3708,7 @@ function widget:Update(dt)
 	end
 	local store, reason, startFrame, endFrame, disk = detail.timeline()
 	if tab.waiting then
-		tab.checkSpeed()
+		tab.checkSpeed(dt)
 		if not visible() or (not store and reason ~= "wait") then
 			close()
 		elseif store then
@@ -3706,7 +3735,7 @@ function widget:Update(dt)
 		close()
 		return
 	end
-	tab.checkSpeed()
+	tab.checkSpeed(dt)
 	if tab.cached() then
 		tab.cached():collect()
 	end
@@ -3893,6 +3922,7 @@ end
 ---@field axisX number
 ---@field axisZ number
 ---@field shadow boolean
+---@field nextModel RewindModel? Next visible unit with the same textures
 
 local visibleUnits = {} ---@type RewindModel[]
 local barScales = {} ---@type table<integer, number>
@@ -3929,7 +3959,11 @@ local iconBase, iconStart, iconVanish, iconDistance = 0, 0, 0, 0 ---@type number
 local iconZoom ---@type number?
 local screenIcons, sortDepth = true, true ---@type boolean,boolean
 
-local function prepareIcons()
+local function prepareIcons(unitCount)
+	-- For large armies, stop drawing models and shadows a little earlier
+	-- behind fully faded-in icons. Use the recorded population, not frame
+	-- time, so repeated seeks and momentary stalls cannot toggle detail.
+	detail.iconCover = 0.9 + 0.35 * math.min(1, math.max(0, (unitCount - 1000) / 1000))
 	iconCount = 0
 	iconZoom = nil
 	if not Spring.GetIconData or #groundCamera.vp ~= 16 then
@@ -4019,7 +4053,7 @@ local function addIcon(unit, id, def, distanceSq)
 	icon.half, icon.alpha, icon.team = half, alpha, unit.team
 	icon.id, icon.order, icon.distance = id, data.drawOrder or 0, distanceSq
 	icon.atlas, icon.uv = data.atlas, data.atlasTexCoords
-	return not screenIcons or (zoom > iconStart and def.radius * groundCamera.focal / w < half * 0.9)
+	return not screenIcons or (zoom > iconStart and def.radius * groundCamera.focal / w < half * detail.iconCover)
 end
 
 local function drawIcons()
@@ -4370,20 +4404,83 @@ do
 	end
 end
 
+-- Read the engine's definition proxies once, including for off-screen
+-- units that still occupy resources or contribute a shield.
+do
+	local defs = {}
+	function detail.renderDef(id)
+		local info = defs[id]
+		if not info then
+			local def = UnitDefs[id] ---@type RewindUnitDef?
+			if not def then
+				return
+			end
+			local params = motion.params(def)
+			info = {
+				source = def,
+				params = params,
+				commander = params.iscommander
+					or params.isdecoycommander
+					or params.isscavcommander
+					or params.isscavdecoycommander,
+				radius = def.radius,
+				isBuilding = def.isBuilding,
+				needGeo = def.needGeo,
+				resource = def.needGeo or (def.extractsMetal or 0) > 0,
+				canFly = def.canFly,
+				floatOnWater = def.floatOnWater,
+				wantedHeight = def.wantedHeight,
+			}
+			defs[id] = info
+		end
+		return info
+	end
+end
+
+-- Keep the visible array in PIP order for poses and labels. Both opaque
+-- passes can walk the same per-definition chains without sorting or copying it.
+detail.batches = {}
+detail.batchCount = 0
+function detail.batch(batch, unit)
+	unit.nextModel = nil
+	if batch.last then
+		batch.last.nextModel = unit
+	else
+		batch.first = unit
+		detail.batchCount = detail.batchCount + 1
+		detail.batches[detail.batchCount] = batch
+	end
+	batch.last = unit
+end
+
 ---@param state PipHistoryView
 local function collectUnits(state)
+	for i = 1, detail.batchCount do
+		detail.batches[i].last = nil
+	end
+	detail.batchCount = 0
 	detail.commanderCount = 0
 	local cx, cy, cz = Spring.GetCameraPosition()
-	prepareIcons()
-	local tick = (tab.cached() or poseStore == state.store) and sampleAt(frame - frame % detail.step(frame))
+	prepareIcons(state.outCount)
+	local disk = tab.cached()
+	local step = detail.step(frame)
+	local poses, doors, tick
+	if disk then
+		poses = poseWindow(motion.step)
+		tick = sampleAt(frame - frame % step)
+	elseif poseStore and poseStore == state.store then
+		poses = poseWindow(step)
+		doors = step < motion.step and poseWindow(motion.step)
+		tick = poses.first
+	end
 	-- A sparse sample can predate a hit or completion that PIP already knows about.
-	local vitals, indices = detail.readGroups(detail.step(frame) == poseStep and tick and tick.vitals, detail)
+	local vitals, indices = detail.readGroups(step == poseStep and tick and tick.vitals, detail)
 	-- Match BuildETA using the preceding second, never progress from after the viewed frame.
 	local past = vitals and sampleAt(tick.frame - fps)
 	local previous, prior = detail.readGroups(past and past.vitals, detail.earlier)
 	local base = math.floor(frame / motion.step) * motion.step
 	local from, to
-	if tab.cached() or poseStore == state.store then
+	if disk or poseStore == state.store then
 		if motion.to.tick and motion.to.tick.frame == base then
 			motion.from, motion.to = motion.to, motion.from
 		end
@@ -4399,13 +4496,13 @@ local function collectUnits(state)
 	local count, castShadows = 0, false ---@type integer, boolean
 	for i = 1, state.outCount do
 		local id, defID = state.outId[i], state.outDef[i]
-		local def = UnitDefs[defID] ---@type RewindUnitDef?
+		local def = detail.renderDef(defID)
 		if def and state.outFlags[i] % (2 * history.F_RADAR) < history.F_RADAR then
 			local x, z = state.outX[i], state.outZ[i]
 			if motion.occupied and def.isBuilding then
 				motion.occupied[math.floor(x + 0.5) * 65536 + math.floor(z + 0.5)] = true
 			end
-			if def.needGeo or (def.extractsMetal or 0) > 0 then
+			if def.resource then
 				occupySpot(x, z, def.needGeo == true)
 			end
 			local y = getGroundHeight(x, z) ---@type number
@@ -4435,7 +4532,7 @@ local function collectUnits(state)
 			if tick and tick.generators[id] == defID and build >= 1 then
 				charge = tick.charge[id]
 				if charge and charge > 0 then
-					addShield(x, y, z, def, charge)
+					addShield(x, y, z, def.source, charge)
 				end
 			end
 			if isSphereInView(x, y, z, def.radius) then
@@ -4446,7 +4543,7 @@ local function collectUnits(state)
 				unit.x, unit.y, unit.z = x, y, z
 				unit.defID, unit.team = defID, state.outTeam[i]
 				unit.anchor = not (def.canFly or def.floatOnWater)
-				local params = motion.params(def)
+				local params = def.params
 				unit.normalMap = params.normaltex or false
 				unit.height = modelHeight(defID, def.radius)
 				unit.seed = (id * 0.61803398875) % 1
@@ -4464,19 +4561,15 @@ local function collectUnits(state)
 				unit.flash = state.flashes and state.flashes[id] or 0
 				local distanceSq = (x - cx) ^ 2 + (y - cy) ^ 2 + (z - cz) ^ 2
 				unit.distanceSq = distanceSq
-				local icon = addIcon(unit, id, def, distanceSq)
-				if
-					params.iscommander
-					or params.isdecoycommander
-					or params.isscavcommander
-					or params.isscavdecoycommander
-				then
-					detail.addCommander(unit, def, params, icon)
+				local icon = addIcon(unit, id, def.source, distanceSq)
+				if def.commander then
+					detail.addCommander(unit, def.source, params, icon)
 				end
 				if icon then
 					count = count - 1
 				else
-					applyPose(unit, id)
+					detail.batch(def, unit)
+					applyPose(unit, id, poses, doors, disk)
 					local posed = unit.lists ~= nil
 					if not posed then
 						local track = motion.follow(state, id, x, z)
@@ -4522,57 +4615,72 @@ local function collectUnits(state)
 	return count, castShadows
 end
 
-local function drawModels(count, shadows)
-	local lastParalysis
+local function drawModels(shadows)
+	local lastParalysis, lastAnchor, lastTeam
 	local currentNormal ---@type string|false|nil
-	for i = 1, count do
-		local unit = visibleUnits[i]
-		---@cast unit -nil
-		if not shadows or unit.shadow then
-			gl.PushMatrix()
-			gl.Translate(unit.x, unit.y, unit.z)
-			if unit.tilt then
-				gl.Rotate(unit.tilt, unit.axisX, 0, unit.axisZ)
-			end
-			if unit.flying and unit.rotation then
-				gl.MultMatrix(unit.rotation)
-			else
-				gl.Rotate(unit.angle, 0, 1, 0)
-			end
-			gl.Uniform(uniforms.origin, unit.x, unit.y, unit.z, unit.height)
-			gl.Uniform(uniforms.anchor, groundHeights and unit.anchor and 1 or 0)
-			if not shadows then
-				local paralysis = unit.emp or 0
-				if lastParalysis ~= paralysis then
-					gl.Uniform(uniforms.paralysis, paralysis)
-					lastParalysis = paralysis
+	for i = 1, detail.batchCount do
+		local unit = detail.batches[i].first ---@type RewindModel?
+		local bound ---@type integer?
+		while unit do
+			if not shadows or unit.shadow then
+				if not bound then
+					bound = unit.defID
+					gl.UnitShapeTextures(bound, true)
 				end
-				gl.Uniform(uniforms.condition, unit.build, unit.health, unit.flash, unit.seed)
-				local r, g, b = Spring.GetTeamColor(unit.team)
-				gl.Uniform(uniforms.team, r or 1, g or 1, b or 1, 1)
-				if currentNormal ~= unit.normalMap then
-					currentNormal = unit.normalMap
-					local bound = currentNormal and gl.Texture(2, currentNormal)
-					gl.Uniform(uniforms.hasNormal, bound and 1 or 0)
+				gl.PushMatrix()
+				gl.Translate(unit.x, unit.y, unit.z)
+				if unit.tilt then
+					gl.Rotate(unit.tilt, unit.axisX, 0, unit.axisZ)
 				end
-			end
-			gl.UnitShapeTextures(unit.defID, true)
-			if unit.lists then
-				for p = 1, #unit.lists do
-					if unit.lists[p] then
-						gl.PushMatrix()
-						local matrix = unit.matrices[p]
-						---@cast matrix -nil
-						gl.MultMatrix(matrix)
-						gl.CallList(unit.lists[p])
-						gl.PopMatrix()
+				if unit.flying and unit.rotation then
+					gl.MultMatrix(unit.rotation)
+				else
+					gl.Rotate(unit.angle, 0, 1, 0)
+				end
+				gl.Uniform(uniforms.origin, unit.x, unit.y, unit.z, unit.height)
+				local anchor = groundHeights and unit.anchor and 1 or 0
+				if lastAnchor ~= anchor then
+					gl.Uniform(uniforms.anchor, anchor)
+					lastAnchor = anchor
+				end
+				if not shadows then
+					local paralysis = unit.emp or 0
+					if lastParalysis ~= paralysis then
+						gl.Uniform(uniforms.paralysis, paralysis)
+						lastParalysis = paralysis
+					end
+					gl.Uniform(uniforms.condition, unit.build, unit.health, unit.flash, unit.seed)
+					if lastTeam ~= unit.team then
+						local r, g, b = Spring.GetTeamColor(unit.team)
+						gl.Uniform(uniforms.team, r or 1, g or 1, b or 1, 1)
+						lastTeam = unit.team
+					end
+					if currentNormal ~= unit.normalMap then
+						currentNormal = unit.normalMap
+						local normal = currentNormal and gl.Texture(2, currentNormal)
+						gl.Uniform(uniforms.hasNormal, normal and 1 or 0)
 					end
 				end
-			else
-				drawShape(unit.defID, unit.team, true)
+				if unit.lists then
+					for p = 1, #unit.lists do
+						if unit.lists[p] then
+							gl.PushMatrix()
+							local matrix = unit.matrices[p]
+							---@cast matrix -nil
+							gl.MultMatrix(matrix)
+							gl.CallList(unit.lists[p])
+							gl.PopMatrix()
+						end
+					end
+				else
+					drawShape(unit.defID, unit.team, true)
+				end
+				gl.PopMatrix()
 			end
-			gl.UnitShapeTextures(unit.defID, false)
-			gl.PopMatrix()
+			unit = unit.nextModel
+		end
+		if bound then
+			gl.UnitShapeTextures(bound, false)
 		end
 	end
 end
@@ -4660,18 +4768,18 @@ function motion.drawPlans()
 	gl.Culling(false)
 end
 
-local function drawShadowMap(count)
+local function drawShadowMap()
 	gl.Clear(GL.COLOR_BUFFER_BIT, 0, 0, 0, 0)
 	gl.LoadMatrix(groundCamera.view)
 	gl.Uniform(uniforms.anchor, 0)
 	drawFeatures(rocks)
 	drawFeatures(scenery)
-	drawModels(count, true)
+	drawModels(true)
 end
 
 -- A single-channel height map along the sun rays. MAX keeps the nearest
 -- caster without a separate depth attachment or another model draw.
-local function drawShadows(count, strength, sx, sy, sz)
+local function drawShadows(strength, sx, sy, sz)
 	local camera = groundCamera
 	if not groundDepth or camera.focal <= 0 then
 		return
@@ -4703,7 +4811,7 @@ local function drawShadows(count, strength, sx, sy, sz)
 	gl.Uniform(uniforms.shadowPass, 1)
 	gl.Blending(GL.ONE, GL.ONE)
 	gl.BlendEquation(GL.MAX)
-	gl.RenderToTexture(shadowMap, drawShadowMap, count)
+	gl.RenderToTexture(shadowMap, drawShadowMap)
 	gl.BlendEquation(GL.FUNC_ADD)
 	gl.Texture(3, shadowMap)
 	if strength > 0 then
@@ -4846,7 +4954,7 @@ local function drawScene(state, program)
 		and (strength > 0 or unitDensity > 0)
 		and shadows > 0
 	then
-		drawShadows(count, strength, sx, sy, sz)
+		drawShadows(strength, sx, sy, sz)
 	end
 	gl.Uniform(uniforms.ambient, gl.GetSun("ambient", "unit"))
 	gl.Uniform(uniforms.sunlight, gl.GetSun("diffuse", "unit"))
@@ -4887,7 +4995,7 @@ local function drawScene(state, program)
 	drawFeatures(scenery)
 	drawFeatures(rocks)
 	gl.Culling(GL.BACK)
-	drawModels(count, false)
+	drawModels(false)
 	gl.Culling(false)
 	gl.Texture(3, false)
 	motion.drawPlans()

@@ -21,7 +21,7 @@ The preview opens paused, up to ten seconds back. The match or replay continues 
 | Timeline | Drag to a moment in the available history. |
 | Play/Pause | Click to play or pause. Right-click to reverse direction. |
 | Speed (replays) | Click the current speed to choose **0.25×**, **0.5×**, **1×**, **2×** or **4×**. Toggle **Reverse** in the same menu to play backwards. A minus sign shows when it is on. |
-| Prebuffer (replays) | Click the double arrows above the segmented bar to run the replay at 10× in the background. Click again or exit the preview to restore the previous speed and pause state. |
+| Prebuffer (replays) | Click the double arrows above the segmented bar to run the replay at up to 10× in the background. Prebuffer slows down automatically when the preview needs more time to render. Click again or exit the preview to restore the previous speed and pause state. |
 | **LIVE** | Return to the time shown on the button and the live minimap. |
 | **Esc** | Close the speed menu if open. Otherwise, exit the preview. |
 
