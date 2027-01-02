@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.23.1",
+		version = "0.23.2",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,

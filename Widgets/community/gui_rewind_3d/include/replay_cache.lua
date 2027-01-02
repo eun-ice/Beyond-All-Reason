@@ -54,14 +54,9 @@ local function reader(data)
 		assert(pos <= #data + 1, "short field")
 		return data:sub(start, pos - 1)
 	end
-	return get,
-		integer,
-		function()
-			assert(pos == #data + 1, "trailing bytes")
-		end,
-		function()
-			return pos <= #data
-		end
+	return get, integer, function()
+		assert(pos == #data + 1, "trailing bytes")
+	end
 end
 
 function Cache.packStreams(t)
@@ -153,19 +148,15 @@ function Cache.packDetail(first, last, source)
 			end
 		end
 	end
-	-- Optional numeric snapshot at the tick boundary. Older blocks end
-	-- after the samples, so an existing cache can still be extended.
-	local roster = source.roster and source.roster(last)
-	if roster then
-		floats(buf, roster)
-	end
+	-- R3D2 always includes the roster field, empty if the HUD is off.
+	floats(buf, source.roster and source.roster(last) or {})
 	local data = table.concat(buf)
 	assert(#data <= limit)
 	return assert(VFS.ZlibCompress(data))
 end
 
 function Cache.unpackDetail(data, first, last)
-	local get, integer, finish, more = reader(VFS.ZlibDecompress(data))
+	local get, integer, finish = reader(VFS.ZlibDecompress(data))
 	local out = { samples = {}, motion = {}, events = {}, stats = {}, anchors = {} }
 	local anchors = values(get, 2)
 	for i = 1, #anchors, 2 do
@@ -217,10 +208,9 @@ function Cache.unpackDetail(data, first, last)
 			end
 		end
 	end
-	if more() then
-		out.roster = values(get, 4)
-		assert(#out.roster <= 4096)
-	end
+	local roster = values(get, 4)
+	assert(#roster <= 4096)
+	out.roster = #roster > 0 and roster or nil
 	finish()
 	return out
 end
@@ -233,7 +223,7 @@ end
 -- The launcher provides a private working copy. A footer makes an
 -- interrupted append distinguishable from the last complete record.
 local function signature(key)
-	return "R3D1 " .. key .. "\n"
+	return "R3D2 " .. key .. "\n"
 end
 
 function Cache.open()
