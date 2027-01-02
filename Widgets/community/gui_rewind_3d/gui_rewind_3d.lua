@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.19.0",
+		version = "0.20.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -71,6 +71,7 @@ local tab = { left = 0, right = 0, bottom = 0, top = 0 }
 tab.speeds = { 0.25, 0.5, 1, 2, 4 }
 tab.speedMenu = false ---@type boolean
 tab.previewSpeed = 1 ---@type number
+tab.waiting = false ---@type boolean
 
 function tab.visible()
 	-- Only the replay tab shares its slot with the order menu.
@@ -335,7 +336,7 @@ local function syncMinimap()
 		return
 	end
 	if not active or position ~= frame then
-		pip.historySeek(frame)
+		pip.historySeek(frame, false)
 	end
 	-- Entering PIP history starts its own clock. Only the 3D timeline should advance.
 	if not active or playing then
@@ -371,9 +372,7 @@ local function restoreMinimap()
 	elseif pip.historyGetState() then
 		pip.historyExit()
 	end
-	if not saved.shown then
-		pip.historyShowStrip(false)
-	end
+	pip.historyShowStrip(saved.shown == true)
 end
 
 ---@class (private) RewindSpot
@@ -846,6 +845,7 @@ do
 end
 
 local function close()
+	tab.waiting = false
 	tab.speedMenu = false
 	tab.stopFastForward()
 	if tab.cached() then
@@ -3504,44 +3504,26 @@ function detail.selectView(store, disk)
 	return true
 end
 
-local function toggle()
-	if not eligible() then
-		return false
-	end
-	if view then
-		close()
-		return true
-	end
-	if not visible() then
-		return false
-	end
-
-	local store, reason, startFrame, endFrame, disk = detail.timeline()
-	if not store then
-		Spring.Echo(label(reason))
-		return true
-	end
+function tab.startView(store, startFrame, endFrame, disk)
 	if not history then
 		local ok, lib = pcall(VFS.Include, "luaui/Include/pip_history.lua", widget, VFS.ZIP)
 		if not ok or type(lib) ~= "table" or not lib.newView or not lib.F_RADAR then
 			Spring.Echo(label("history"))
-			return true
+			return false
 		end
 		history = lib
 	end
 	if not shader and not createShader() then
 		Spring.Echo(label("render"))
-		return true
+		return false
 	end
 	if not groundShader then
 		createGroundShader()
 	end
 	first, last = startFrame, endFrame
 	frame = math.max(first, math.min(last, disk and Spring.GetGameFrame() or last) - 10 * fps)
-	rate = 0
-	tab.previewSpeed = 1
 	if not detail.selectView(store, disk) then
-		return true
+		return false
 	end
 	muteLiveSounds()
 	syncMinimap()
@@ -3550,6 +3532,35 @@ local function toggle()
 	shadowDensity = gl.GetSun("shadowDensity", "ground")
 	if shadowDensity then
 		Spring.SetSunLighting({ groundShadowDensity = 0 })
+	end
+	return true
+end
+
+local function toggle()
+	if not eligible() then
+		return false
+	end
+	if view or tab.waiting then
+		close()
+		return true
+	end
+	if not visible() then
+		return false
+	end
+
+	local store, reason, startFrame, endFrame, disk = detail.timeline()
+	if not store and reason ~= "wait" then
+		Spring.Echo(label(reason))
+		return true
+	end
+	rate = 0
+	tab.previewSpeed = 1
+	if store then
+		tab.startView(store, startFrame, endFrame, disk)
+	elseif replay then
+		-- Prebuffer can run before PIP has recorded a seekable range.
+		tab.waiting = true
+		frame, first, last = 0, 0, 0
 	end
 	return true
 end
@@ -3627,11 +3638,23 @@ function widget:Update(dt)
 	if poseStore and not fullView() then
 		clearPoses()
 	end
-	if not view then
+	if not view and not tab.waiting then
 		return
 	end
-	local store, _, startFrame, endFrame, disk = detail.timeline()
-	if not visible() or not store or (not tab.cached() and store ~= view.store) then
+	local store, reason, startFrame, endFrame, disk = detail.timeline()
+	if tab.waiting then
+		tab.checkSpeed()
+		if not visible() or (not store and reason ~= "wait") then
+			close()
+		elseif store then
+			tab.waiting = false
+			if not tab.startView(store, startFrame, endFrame, disk) then
+				close()
+			end
+		end
+		return
+	end
+	if not view or not visible() or not store or (not tab.cached() and store ~= view.store) then
 		close()
 		return
 	end
@@ -5487,7 +5510,7 @@ local function target(x, y)
 	if not visible() then
 		return
 	end
-	if not view then
+	if not view and not tab.waiting then
 		if x >= tab.left and x < tab.right and y >= tab.bottom and y < tab.top and tab.visible() then
 			return "open"
 		end
@@ -5508,11 +5531,11 @@ local function target(x, y)
 	end
 	if x >= 0 and x <= panelWidth and y >= 0 and y <= panelHeight then
 		if x >= trackLeft - 10 and x <= trackRight + 10 then
-			return "controls"
+			return tab.waiting and "wait" or "controls"
 		end
 		if y >= 14 and y <= 58 then
 			if x >= 12 and x <= 56 then
-				return rate == 0 and "play" or "pause"
+				return tab.waiting and "wait" or (rate == 0 and "play" or "pause")
 			end
 			if replay and x >= 60 and x <= 116 then
 				return "speed"
@@ -5536,7 +5559,7 @@ function widget:GetTooltip(x, y)
 	local item = target(x, y)
 	if item == "open" then
 		local _, reason = detail.timeline()
-		return label("open") .. "\n" .. label(reason or "help")
+		return label("open") .. "\n" .. label((replay and reason == "wait") and "fast" or reason or "help")
 	end
 	if item == "controls" and detail.disk and detail.disk.loaded > 0 then
 		local length = Spring.GetReplayLength and Spring.GetReplayLength()
@@ -5676,12 +5699,16 @@ local function drawPanel(hover)
 	gl.Translate(left, bottom, 0)
 	gl.Scale(scale, scale, 1)
 	box(12, 44, false, hover == "play" or hover == "pause")
+	if tab.waiting then
+		gl.Color(1, 1, 1, 0.35)
+	end
 	if rate == 0 then
 		gl.BeginEnd(GL.TRIANGLES, triangle, 34, 36, tab.previewSpeed < 0 and -1 or 1)
 	else
 		gl.Rect(28, 29, 32, 43)
 		gl.Rect(36, 29, 40, 43)
 	end
+	gl.Color(1, 1, 1, 1)
 	local liveFrame = Spring.GetGameFrame()
 	if replay then
 		box(60, 56, tab.speedMenu, hover == "speed")
@@ -5692,25 +5719,28 @@ local function drawPanel(hover)
 	local liveX = panelWidth - 96
 	box(liveX, 84, false, hover == "close")
 	rounded(liveX + 13, 40, liveX + 20, 47, 3, { 1, 0.78, 0.38, 1 })
-	local cursor = trackLeft + (trackRight - trackLeft) * (frame - first) / (last - first)
+
 	if draw and draw.Slider then
 		draw.Slider(trackLeft, 20, trackRight, 28)
 	else
 		rounded(trackLeft, 20, trackRight, 28, 2, { 0.25, 0.25, 0.25, 1 })
 	end
-	if cursor > trackLeft + 1 then
-		rounded(trackLeft, 21, cursor, 27, 1, { 0.42, 0.42, 0.42, 1 }, { 0.83, 0.83, 0.83, 1 })
-	end
-	if detail.disk and detail.disk.loaded > 0 then
-		local live = trackLeft
-			+ (trackRight - trackLeft) * math.max(0, math.min(1, (liveFrame - first) / (last - first)))
-		rounded(live - 2, 15, live + 2, 33, 1, { 1, 0.78, 0.38, 1 })
-	end
-	local grip = (hover == "controls" or dragging) and 8 or 6
-	if draw and draw.Slider and draw.SliderKnob then
-		draw.SliderKnob(cursor, 24, grip)
-	else
-		rounded(cursor - grip, 24 - grip, cursor + grip, 24 + grip, 2, { 1, 1, 1, 1 })
+	if not tab.waiting then
+		local cursor = trackLeft + (trackRight - trackLeft) * (frame - first) / (last - first)
+		if cursor > trackLeft + 1 then
+			rounded(trackLeft, 21, cursor, 27, 1, { 0.42, 0.42, 0.42, 1 }, { 0.83, 0.83, 0.83, 1 })
+		end
+		if detail.disk and detail.disk.loaded > 0 then
+			local live = trackLeft
+				+ (trackRight - trackLeft) * math.max(0, math.min(1, (liveFrame - first) / (last - first)))
+			rounded(live - 2, 15, live + 2, 33, 1, { 1, 0.78, 0.38, 1 })
+		end
+		local grip = (hover == "controls" or dragging) and 8 or 6
+		if draw and draw.Slider and draw.SliderKnob then
+			draw.SliderKnob(cursor, 24, grip)
+		else
+			rounded(cursor - grip, 24 - grip, cursor + grip, 24 + grip, 2, { 1, 1, 1, 1 })
+		end
 	end
 	local font = tab.font or (WG.fonts and WG.fonts.getFont and WG.fonts.getFont(2, 1.6))
 	tab.font = font
@@ -5798,7 +5828,7 @@ function widget:DrawScreen()
 	end
 	local mx, my, pressed = Spring.GetMouseState()
 	local hover = target(mx, my)
-	if view then
+	if view or tab.waiting then
 		drawPanel(hover)
 	elseif tab.visible() then
 		drawTab(hover == "open", pressed)
@@ -5884,7 +5914,7 @@ function widget:MouseRelease()
 end
 
 function widget:KeyPress(key)
-	if key == 27 and view and eligible() then
+	if key == 27 and (view or tab.waiting) and eligible() then
 		if tab.speedMenu then
 			tab.speedMenu = false
 			return true

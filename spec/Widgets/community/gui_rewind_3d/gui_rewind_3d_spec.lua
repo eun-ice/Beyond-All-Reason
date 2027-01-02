@@ -291,13 +291,13 @@ local function setupMinimap(map)
 			historyGetState = function()
 				return map.active, map.frame, map.playing
 			end,
-			historySeek = function(f)
+			historySeek = function(f, showStrip)
 				assert.is_true(f < map.live - 1)
 				if not map.active then
 					map.playing = true
 				end
 				map.seeks = map.seeks + 1
-				map.active, map.shown, map.frame = true, true, f
+				map.active, map.shown, map.frame = true, showStrip ~= false, f
 			end,
 			historyPlay = function(play)
 				map.playing = play
@@ -328,6 +328,7 @@ describe("3D Rewind", function()
 		local map = {}
 		local widget = setupMinimap(map)
 		assert.equal(900, map.frame)
+		assert.is_false(map.shown)
 		assert.is_false(map.playing)
 		widget:Update(1)
 		assert.equal(1, map.seeks)
@@ -355,6 +356,7 @@ describe("3D Rewind", function()
 		local map = { active = true, shown = true, frame = 123, playing = true }
 		local widget, state = setupMinimap(map)
 		assert.equal(900, map.frame)
+		assert.is_false(map.shown)
 		assert.is_false(map.playing)
 		state.toggle()
 		assert.equal(123, map.frame)
@@ -2318,9 +2320,9 @@ describe("replay cache", function()
 end)
 
 describe("independent replay and preview speeds", function()
-	local function viewer(paused)
+	local function viewer(paused, empty)
 		local map = { speed = 2, paused = paused }
-		local w, _, _, env = setupMinimap(map)
+		local w, state, _, env = setupMinimap(map)
 		env.Spring.GetGameState = function()
 			return true, false, map.paused
 		end
@@ -2334,8 +2336,52 @@ describe("independent replay and preview speeds", function()
 				map.speed = assert(tonumber(c:match("^setspeed (.*)")))
 			end
 		end
+		if empty then
+			state.toggle()
+			env.WG.pipHistoryStore.GetRange = function()
+				return map.startFrame, map.endFrame
+			end
+			env.Spring.Echo = function(message)
+				error(message)
+			end
+			map.live, map.seeks = 0, 0
+			w:MousePress(20, 100, 1)
+		end
 		return w, map
 	end
+
+	it("starts prebuffer without a cache and enables seeking once the first range arrives", function()
+		local w, map = viewer(true, true)
+		assert.matches("gui_rewind_3d.fast$", w:GetTooltip(fastX, 48))
+		assert.matches("gui_rewind_3d.wait$", w:GetTooltip(600, 42))
+		w:MousePress(fastX, 48, 1)
+		assert.equal(10, map.speed)
+		assert.is_false(map.paused)
+		map.live, map.startFrame, map.endFrame = 60, 59, 59
+		w:MousePress(600, 42, 1)
+		w:MouseRelease()
+		w:Update(1)
+		w:DrawScreen()
+		assert.equal(0, map.seeks)
+		map.live, map.endFrame = 120, 119
+		w:Update(1)
+		assert.equal(59, map.frame)
+		assert.is_false(map.shown)
+		assert.matches("gui_rewind_3d.controls$", w:GetTooltip(600, 42))
+		assert.equal(10, map.speed)
+		w:MousePress(liveX, 48, 1)
+		assert.is_true(map.paused)
+		assert.equal(2, map.speed)
+	end)
+
+	it("can cancel prebuffer before the first tick and restore the paused replay", function()
+		local w, map = viewer(true, true)
+		w:MousePress(fastX, 48, 1)
+		assert.is_true(w:KeyPress(27))
+		assert.is_true(map.paused)
+		assert.equal(2, map.speed)
+		assert.is_false(w:IsAbove(fastX, 48))
+	end)
 
 	local function chooseSpeed(w, y)
 		w:MousePress(speedX, 48, 1)
