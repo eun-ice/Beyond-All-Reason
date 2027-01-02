@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.16.0",
+		version = "0.17.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -63,10 +63,10 @@ local width, height, vpx, vpy = Spring.GetViewGeometry()
 local left, bottom, scale = 0, 0, 1 ---@type number, number, number
 local frame, first, last, rate = 0, 0, 0, 0 ---@type number, number, number, number
 local dragging, captured = false, false
-local title, liveLabel
+local liveLabel
 local fps = Game.gameSpeed
-local panelWidth, panelHeight = replay and 714 or 590, 72
-local trackLeft, trackRight = replay and 208 or 146, replay and 538 or 476
+local panelWidth, panelHeight = replay and 652 or 510, 72
+local trackLeft, trackRight = replay and 130 or 72, replay and 480 or 398
 local tab = { left = 0, right = 0, bottom = 0, top = 0 }
 
 function tab.visible()
@@ -3535,6 +3535,7 @@ local function toggle()
 	first, last = startFrame, endFrame
 	frame = math.max(first, math.min(last, disk and Spring.GetGameFrame() or last) - 10 * fps)
 	rate = 0
+	tab.half = false
 	if not detail.selectView(store, disk) then
 		return true
 	end
@@ -3562,7 +3563,7 @@ end
 
 function widget:LanguageChanged()
 	audio.detach()
-	title, liveLabel = nil, nil
+	liveLabel = nil
 end
 
 function widget:Shutdown()
@@ -5486,23 +5487,17 @@ local function target(x, y)
 			return "controls"
 		end
 		if y >= 14 and y <= 58 then
-			if replay and x >= 135 and x <= 194 then
-				return "slow"
+			if x >= 12 and x <= 56 then
+				return rate == 0 and "play" or "pause"
 			end
-			if replay and x >= 554 and x <= 626 then
+			if replay and x >= 60 and x <= 116 then
+				return tab.half and "normal" or "slow"
+			end
+			if replay and x >= 496 and x <= 552 then
 				return tab.fast and "stopFast" or "fast"
 			end
-			if x >= (replay and 630 or 494) and x <= panelWidth - 12 then
+			if x >= panelWidth - 96 and x <= panelWidth - 12 then
 				return "close"
-			end
-			if x >= 12 and x < 52 then
-				return "back"
-			end
-			if x >= 52 and x < 92 then
-				return "pause"
-			end
-			if x >= 92 and x < 132 then
-				return "play"
 			end
 		end
 		return "panel"
@@ -5527,8 +5522,6 @@ function widget:GetTooltip(x, y)
 			.. " "
 			.. clockText(last)
 			.. (length and length > 0 and (" / " .. clockText(length * fps)) or "")
-			.. "\n"
-			.. label("fast")
 	end
 	if item and item ~= "panel" then
 		return label(item)
@@ -5550,6 +5543,24 @@ end
 local function forwardIcon(x, y)
 	triangle(x - 5, y, 1)
 	triangle(x + 5, y, 1)
+end
+
+-- The moving segment marks background activity. Only the timeline measures progress.
+function tab.bufferIcon(x, y, liveFrame, active)
+	gl.Color(1, 1, 1, 1)
+	gl.BeginEnd(GL.TRIANGLES, forwardIcon, x, y + 4)
+	local pulse = math.floor(liveFrame / 50) % 5
+	for i = 0, 4 do
+		local edge = x - 18 + i * 7.5
+		if active then
+			local a = 1 - 0.17 * ((pulse - i) % 5)
+			gl.Color(1, 0.78, 0.38, a)
+		else
+			gl.Color(1, 1, 1, i < 2 and 0.94 or 0.32)
+		end
+		gl.Rect(edge, y - 11, edge + 6, y - 7)
+	end
+	gl.Color(1, 1, 1, 1)
 end
 
 local function box(x, w, active, hovered)
@@ -5580,21 +5591,22 @@ local function drawPanel(hover)
 	gl.PushMatrix()
 	gl.Translate(left, bottom, 0)
 	gl.Scale(scale, scale, 1)
-	box(12, 38, rate < 0, hover == "back")
-	gl.BeginEnd(GL.TRIANGLES, rewindIcon, 31, 36)
-	box(53, 38, rate == 0, hover == "pause")
-	gl.Rect(66, 29, 70, 43)
-	gl.Rect(74, 29, 78, 43)
-	box(94, 38, rate == 1, hover == "play")
-	gl.BeginEnd(GL.TRIANGLES, triangle, 113, 36, 1)
-	if replay then
-		box(135, 59, rate == 0.5, hover == "slow")
-		box(554, 72, tab.fast ~= nil, hover == "fast" or hover == "stopFast")
-		gl.BeginEnd(GL.TRIANGLES, forwardIcon, 572, 36)
+	box(12, 44, false, hover == "play" or hover == "pause")
+	if rate == 0 then
+		gl.BeginEnd(GL.TRIANGLES, triangle, 34, 36, 1)
+	else
+		gl.Rect(28, 29, 32, 43)
+		gl.Rect(36, 29, 40, 43)
 	end
-	local liveX = replay and 630 or 494
-	box(liveX, panelWidth - 12 - liveX, false, hover == "close")
-	rounded(liveX + 9, 32, liveX + 17, 40, 4, { 1, 0.78, 0.38, 1 })
+	local liveFrame = Spring.GetGameFrame()
+	if replay then
+		box(60, 56, tab.half, hover == "slow" or hover == "normal")
+		box(496, 56, tab.fast ~= nil, hover == "fast" or hover == "stopFast")
+		tab.bufferIcon(524, 36, liveFrame, tab.fast ~= nil)
+	end
+	local liveX = panelWidth - 96
+	box(liveX, 84, false, hover == "close")
+	rounded(liveX + 13, 40, liveX + 20, 47, 3, { 1, 0.78, 0.38, 1 })
 	local cursor = trackLeft + (trackRight - trackLeft) * (frame - first) / (last - first)
 	if draw and draw.Slider then
 		draw.Slider(trackLeft, 20, trackRight, 28)
@@ -5606,7 +5618,7 @@ local function drawPanel(hover)
 	end
 	if detail.disk and detail.disk.loaded > 0 then
 		local live = trackLeft
-			+ (trackRight - trackLeft) * math.max(0, math.min(1, (Spring.GetGameFrame() - first) / (last - first)))
+			+ (trackRight - trackLeft) * math.max(0, math.min(1, (liveFrame - first) / (last - first)))
 		rounded(live - 2, 15, live + 2, 33, 1, { 1, 0.78, 0.38, 1 })
 	end
 	local grip = (hover == "controls" or dragging) and 8 or 6
@@ -5625,16 +5637,12 @@ local function drawPanel(hover)
 		font:SetOutlineColor(0, 0, 0, 0.7)
 	end
 	if replay then
-		hudText(font, "0.5x", 164, 30, 16, "co", 1, 1, 1, 49)
-		hudText(font, "10x", 603, 30, 16, "co", 1, 1, 1, 36)
+		hudText(font, "0.5x", 88, 30, 16, "co", 1, 1, 1, 46)
 	end
-	hudText(font, liveLabel, replay and 673 or 542, 30, 16, "co", 1, 1, 1, 44)
-	local caption = title
-	if replay and (tab.fast or (detail.disk and detail.disk.loaded > 0)) then
-		caption = liveLabel .. " " .. clockText(Spring.GetGameFrame())
-	end
-	hudText(font, caption, trackLeft, 42, 16, "o", 1, 1, 1, 155)
-	hudText(font, clockText(frame) .. "  /  " .. clockText(last), trackRight, 42, 15, "ro", 1, 1, 1, 170)
+	hudText(font, liveLabel, liveX + 49, 38, 14, "co", 1, 1, 1, 48)
+	hudText(font, clockText(liveFrame), liveX + 42, 21, 13, "co", 1, 0.82, 0.5, 68)
+	hudText(font, clockText(frame), trackLeft, 42, 16, "o", 1, 1, 1, 155)
+	hudText(font, clockText(last), trackRight, 42, 15, "ro", 0.85, 0.85, 0.85, 155)
 	if font then
 		font:End()
 	end
@@ -5693,8 +5701,8 @@ function widget:DrawScreen()
 	if not visible() then
 		return
 	end
-	if not title then
-		title, liveLabel = label("open"), label("live")
+	if not liveLabel then
+		liveLabel = label("live")
 	end
 	local mx, my, pressed = Spring.GetMouseState()
 	local hover = target(mx, my)
@@ -5718,6 +5726,16 @@ function widget:MousePress(x, y, button)
 	if not item then
 		return false
 	end
+	if button == 3 and (item == "play" or item == "pause") then
+		if rate < 0 then
+			rate = -rate
+			audio.resume()
+		else
+			rate = tab.half and -0.5 or -1
+			audio.pause()
+		end
+		return true
+	end
 	if button ~= 1 then
 		return true
 	end
@@ -5733,14 +5751,17 @@ function widget:MousePress(x, y, button)
 		dragging = true
 		rate = 0
 		seek(x)
-	elseif item == "back" then
-		audio.pause()
-		rate = -1
 	elseif item == "fast" or item == "stopFast" then
 		tab.fastForward()
-	elseif item == "play" or item == "slow" then
+	elseif item == "slow" or item == "normal" then
+		tab.half = not tab.half
+		if rate == 0 then
+			audio.resume()
+		end
+		rate = (rate < 0 and -1 or 1) * (tab.half and 0.5 or 1)
+	elseif item == "play" then
 		audio.resume()
-		rate = item == "slow" and 0.5 or 1
+		rate = tab.half and 0.5 or 1
 	elseif item == "pause" then
 		audio.pause()
 		rate = 0

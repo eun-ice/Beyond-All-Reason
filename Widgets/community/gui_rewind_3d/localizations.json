@@ -9,13 +9,13 @@
     "help": "Revisit the last 10 seconds. The match or replay keeps its current playback state.",
     "controls": "Drag the timeline to seek. Press Esc to return to the current view.",
     "cached": "Saved through",
-    "fast": "Run the replay at 10x in the background. Preview speed stays unchanged.",
-    "stopFast": "Stop fast-forwarding and restore the previous replay speed and pause state.",
+    "fast": "Prebuffer – Run the replay at 10x in the background without changing the preview speed.",
+    "stopFast": "Stop prebuffering and restore the previous replay speed and pause state.",
     "slow": "Play the 3D preview at half speed",
-    "back": "Play backwards",
-    "pause": "Pause rewind",
-    "play": "Play forwards",
-    "close": "Return to the current view and live minimap"
+    "pause": "Pause preview. Right-click to change direction.",
+    "play": "Play preview. Right-click to play backwards.",
+    "close": "Return to the current view and live minimap",
+    "normal": "Play the 3D preview at normal speed"
   },
   "de": {
     "open": "3D-Rückblick",
@@ -27,12 +27,12 @@
     "help": "Zehn Sekunden zurückspringen. Spiel und Replay behalten ihren Wiedergabestatus.",
     "controls": "Die Zeitleiste zum Spulen ziehen. Esc kehrt zur aktuellen Ansicht zurück.",
     "cached": "Gespeichert bis",
-    "fast": "Replay im Hintergrund mit 10-facher Geschwindigkeit vorspulen. Das Tempo der Vorschau bleibt gleich.",
-    "stopFast": "Vorspulen beenden und das vorherige Replay-Tempo und den Pausenstatus wiederherstellen.",
+    "fast": "Prebuffer – Run the replay at 10x in the background without changing the preview speed.",
+    "stopFast": "Stop prebuffering and restore the previous replay speed and pause state.",
     "slow": "3D-Vorschau mit halber Geschwindigkeit abspielen",
-    "back": "Rückwärts abspielen",
-    "pause": "Rückblick pausieren",
-    "play": "Vorwärts abspielen",
-    "close": "Zur aktuellen Ansicht und Live-Minimap wechseln"
+    "pause": "Vorschau pausieren. Rechtsklick wechselt die Richtung.",
+    "play": "Vorschau abspielen. Rechtsklick spielt rückwärts ab.",
+    "close": "Zur aktuellen Ansicht und Live-Minimap wechseln",
+    "normal": "3D-Vorschau mit normaler Geschwindigkeit abspielen"
   }
 }

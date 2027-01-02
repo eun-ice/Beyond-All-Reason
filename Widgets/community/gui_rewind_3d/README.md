@@ -6,7 +6,7 @@ Rewatch a fight from any angle while spectating a match or watching a replay. Th
 
 1. Enable the Picture-in-Picture (PIP) minimap and its history. Switch to full spectator vision and wait a few seconds for history to build up.
 2. Click the **◀◀** rewind icon under the replay speed buttons or the rewind icon at the bottom centre when spectating live. You can also press **Ctrl+Shift+F9**. The viewer opens paused about ten seconds back.
-3. Drag the 3D timeline or use its buttons to play backwards, pause or play forwards. Move the camera as usual.
+3. Drag the timeline to seek. Click **Play/Pause** to start or stop the preview. Right-click the same button to change direction. Move the camera as usual.
 4. Click **LIVE** to return to the current frame and live minimap. Press **Esc** to return while restoring the previous minimap mode.
 
 When reviewing the current session, the minimap, recent chat and the watched team's resource bars follow the 3D timeline. In two-sided matches, the Spectator HUD follows it too. A dash means no data was recorded.
@@ -23,9 +23,9 @@ With full shadows enabled, the viewer estimates terrain shadows from the cached 
 
 ## Jump ahead in a saved replay
 
-With 3D Rewind 0.16.0 bundled in BAR Replay Launcher, the first viewing saves completed sections as you play. Open the same replay again, wait for the map and PIP history to initialize, then click **◀◀** and drag to any saved time. Hover over the timeline for the saved duration. The amber marker shows where **LIVE** will take you.
+With 3D Rewind 0.17.0 bundled in BAR Replay Launcher, the first viewing saves completed sections as you play. Open the same replay again, wait for the map and PIP history to initialize, then click **◀◀** and drag to any saved time. Hover over the timeline for the saved duration. The times above the slider show the preview position and the end of the available history. The **LIVE** button shows the actual simulation time, marked in amber on the slider.
 
-Seeking leaves the simulation speed unchanged. Use **0.5x** to watch the 3D preview at half speed or **▶** for normal speed. Click **▶▶ 10x** beside LIVE to run the underlying replay at 10×, even from pause. The replay keeps advancing while you pause, reverse or scrub the preview. Click **▶▶ 10x** again, **LIVE** or **Esc** to restore the previous speed and pause state. A manual speed change in BAR takes precedence.
+Seeking leaves the simulation speed unchanged. Use **0.5x** to switch between half and normal preview speed. Pausing preserves that choice. Click **Prebuffer** (double arrows above a segmented bar) beside LIVE to run the underlying replay at 10×, even from pause. The segments light up in sequence while active. The replay keeps advancing while you pause, reverse or scrub the preview. Click **Prebuffer** again, **LIVE** or **Esc** to restore the previous speed and pause state. A manual speed change in BAR takes precedence.
 
 The camera moves freely in the saved scene. Recoil still simulates the replay from the start. The minimap cannot show future positions. Chat and voice announcements are session-only. Types that have no live model yet can use a static pose.
 
