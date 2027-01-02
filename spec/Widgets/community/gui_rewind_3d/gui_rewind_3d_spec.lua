@@ -3,7 +3,7 @@ local SpecEnv = VFS.Include("spec/support/spec_env.lua")
 local function noop(...) end
 
 -- Centres on the 1200 x 800 replay panel.
-local playX, slowX, fastX, liveX = 340, 388, 776, 842
+local playX, speedX, fastX, liveX = 340, 388, 776, 842
 
 local function setupViewer(recording, prepare)
 	local state = { density = 0.72, fullView = true, features = {} }
@@ -2337,20 +2337,60 @@ describe("independent replay and preview speeds", function()
 		return w, map
 	end
 
-	it("uses a single play/pause toggle and remembers half speed across pauses", function()
+	local function chooseSpeed(w, y)
+		w:MousePress(speedX, 48, 1)
+		assert.is_true(w:IsAbove(speedX, y))
+		w:MousePress(speedX, y, 1)
+		assert.is_false(w:IsAbove(speedX, y))
+	end
+
+	it("changes preview speed without leaving pause and remembers it across pauses", function()
 		local w, map = viewer(false)
+		assert.matches("gui_rewind_3d.speed$", w:GetTooltip(speedX, 48))
+		chooseSpeed(w, 190)
 		assert.matches("gui_rewind_3d.play$", w:GetTooltip(playX, 48))
-		w:MousePress(slowX, 48, 1)
-		assert.matches("gui_rewind_3d.pause$", w:GetTooltip(playX, 48))
-		w:MousePress(playX, 48, 1)
 		w:Update(1)
 		assert.equal(900, map.frame)
 		w:MousePress(playX, 48, 1)
+		assert.matches("gui_rewind_3d.pause$", w:GetTooltip(playX, 48))
 		w:Update(1)
 		assert.equal(915, map.frame)
-		w:MousePress(slowX, 48, 1)
+		w:MousePress(playX, 48, 1)
+		w:MousePress(playX, 48, 1)
 		w:Update(1)
+		assert.equal(930, map.frame)
+		chooseSpeed(w, 164)
+		w:Update(1)
+		assert.equal(960, map.frame)
+	end)
+
+	it("plays at the selected speed in either direction", function()
+		local w, map = viewer(false)
+		w:MousePress(playX, 48, 1)
+		chooseSpeed(w, 137)
+		w:Update(1)
+		assert.equal(960, map.frame)
+		w:MousePress(playX, 48, 3)
+		chooseSpeed(w, 217)
+		w:Update(2)
 		assert.equal(945, map.frame)
+		chooseSpeed(w, 110)
+		w:Update(1)
+		assert.equal(825, map.frame)
+	end)
+
+	it("dismisses the speed menu on Escape or outside clicks without changing playback", function()
+		local w, map = viewer(false)
+		w:MousePress(playX, 48, 1)
+		w:MousePress(speedX, 48, 1)
+		assert.is_true(w:IsAbove(speedX, 190))
+		assert.is_true(w:KeyPress(27))
+		assert.is_false(w:IsAbove(speedX, 190))
+		w:MousePress(speedX, 48, 1)
+		assert.is_false(w:MousePress(600, 400, 1))
+		assert.is_false(w:IsAbove(speedX, 190))
+		w:Update(1)
+		assert.equal(930, map.frame)
 	end)
 
 	it("puts the engine clock on LIVE and uses an icon for prebuffering", function()
@@ -2372,8 +2412,9 @@ describe("independent replay and preview speeds", function()
 
 	it("runs a paused engine at 10x while the preview advances at half speed or holds still", function()
 		local w, map = viewer(true)
-		w:MousePress(slowX, 48, 1)
+		w:MousePress(playX, 48, 1)
 		w:MousePress(fastX, 48, 1)
+		chooseSpeed(w, 190)
 		assert.equal(10, map.speed)
 		assert.is_false(map.paused)
 		map.live = 1500

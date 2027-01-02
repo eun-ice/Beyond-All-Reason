@@ -11,11 +11,10 @@
     "cached": "Saved through",
     "fast": "Prebuffer – Run the replay at 10x in the background without changing the preview speed.",
     "stopFast": "Stop prebuffering and restore the previous replay speed and pause state.",
-    "slow": "Play the 3D preview at half speed",
+    "speed": "Choose the 3D preview speed.",
     "pause": "Pause preview. Right-click to change direction.",
     "play": "Play preview. Right-click to play backwards.",
-    "close": "Return to the current view and live minimap",
-    "normal": "Play the 3D preview at normal speed"
+    "close": "Return to the current view and live minimap"
   },
   "de": {
     "open": "3D-Rückblick",
@@ -29,10 +28,9 @@
     "cached": "Gespeichert bis",
     "fast": "Prebuffer – Run the replay at 10x in the background without changing the preview speed.",
     "stopFast": "Stop prebuffering and restore the previous replay speed and pause state.",
-    "slow": "3D-Vorschau mit halber Geschwindigkeit abspielen",
+    "speed": "Geschwindigkeit der 3D-Vorschau wählen.",
     "pause": "Vorschau pausieren. Rechtsklick wechselt die Richtung.",
     "play": "Vorschau abspielen. Rechtsklick spielt rückwärts ab.",
-    "close": "Zur aktuellen Ansicht und Live-Minimap wechseln",
-    "normal": "3D-Vorschau mit normaler Geschwindigkeit abspielen"
+    "close": "Zur aktuellen Ansicht und Live-Minimap wechseln"
   }
 }

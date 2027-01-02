@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.17.0",
+		version = "0.18.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -68,6 +68,9 @@ local fps = Game.gameSpeed
 local panelWidth, panelHeight = replay and 652 or 510, 72
 local trackLeft, trackRight = replay and 130 or 72, replay and 480 or 398
 local tab = { left = 0, right = 0, bottom = 0, top = 0 }
+tab.speeds = { 0.25, 0.5, 1, 2, 4 }
+tab.speedMenu = false ---@type boolean
+tab.previewSpeed = 1 ---@type number
 
 function tab.visible()
 	-- Only the replay tab shares its slot with the order menu.
@@ -843,6 +846,7 @@ do
 end
 
 local function close()
+	tab.speedMenu = false
 	tab.stopFastForward()
 	if tab.cached() then
 		tab.cached():release()
@@ -3535,7 +3539,7 @@ local function toggle()
 	first, last = startFrame, endFrame
 	frame = math.max(first, math.min(last, disk and Spring.GetGameFrame() or last) - 10 * fps)
 	rate = 0
-	tab.half = false
+	tab.previewSpeed = 1
 	if not detail.selectView(store, disk) then
 		return true
 	end
@@ -5471,6 +5475,10 @@ function widget:DrawScreenPost()
 	end
 end
 
+function tab.speedRow(index)
+	return 85 + (#tab.speeds - index) * 30
+end
+
 local function target(x, y)
 	if not visible() then
 		return
@@ -5482,6 +5490,15 @@ local function target(x, y)
 		return
 	end
 	x, y = (x - left) / scale, (y - bottom) / scale
+	if tab.speedMenu and x >= 46 and x <= 130 and y >= 78 and y <= tab.speedRow(1) + 37 then
+		for i, speed in ipairs(tab.speeds) do
+			local row = tab.speedRow(i)
+			if y >= row and y < row + 30 then
+				return speed
+			end
+		end
+		return "panel"
+	end
 	if x >= 0 and x <= panelWidth and y >= 0 and y <= panelHeight then
 		if x >= trackLeft - 10 and x <= trackRight + 10 then
 			return "controls"
@@ -5491,7 +5508,7 @@ local function target(x, y)
 				return rate == 0 and "play" or "pause"
 			end
 			if replay and x >= 60 and x <= 116 then
-				return tab.half and "normal" or "slow"
+				return "speed"
 			end
 			if replay and x >= 496 and x <= 552 then
 				return tab.fast and "stopFast" or "fast"
@@ -5523,7 +5540,7 @@ function widget:GetTooltip(x, y)
 			.. clockText(last)
 			.. (length and length > 0 and (" / " .. clockText(length * fps)) or "")
 	end
-	if item and item ~= "panel" then
+	if type(item) == "string" and item ~= "panel" then
 		return label(item)
 	end
 	return ""
@@ -5581,7 +5598,58 @@ local function box(x, w, active, hovered)
 	gl.Color(1, 1, 1, 1)
 end
 
+function tab.speedCaret(x, y)
+	local dir = tab.speedMenu and -1 or 1
+	gl.Vertex(x - 4, y - 2 * dir)
+	gl.Vertex(x + 4, y - 2 * dir)
+	gl.Vertex(x, y + 2.5 * dir)
+end
+
+function tab.drawSpeedMenu(hover)
+	local top = tab.speedRow(1) + 37
+	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
+	if draw and draw.Element then
+		draw.Element(left + 46 * scale, bottom + 78 * scale, left + 130 * scale, bottom + top * scale, 1, 1, 1, 1)
+	else
+		rounded(
+			left + 46 * scale,
+			bottom + 78 * scale,
+			left + 130 * scale,
+			bottom + top * scale,
+			6,
+			{ 0.06, 0.06, 0.06, 0.93 }
+		)
+	end
+	gl.PushMatrix()
+	gl.Translate(left, bottom, 0)
+	gl.Scale(scale, scale, 1)
+	rounded(50, 82, 126, top - 4, 4, { 0.055, 0.055, 0.055, 0.78 })
+	for i, speed in ipairs(tab.speeds) do
+		local y = tab.speedRow(i)
+		if speed == tab.previewSpeed or speed == hover then
+			local shade = speed == hover and 0.28 or 0.17
+			rounded(
+				52,
+				y + 1,
+				124,
+				y + 29,
+				3,
+				{ shade, shade, shade, 1 },
+				{ shade + 0.14, shade + 0.14, shade + 0.14, 1 }
+			)
+		end
+		if speed == tab.previewSpeed then
+			rounded(59, y + 12, 65, y + 18, 3, { 1, 0.78, 0.38, 1 })
+		end
+	end
+	gl.Color(1, 1, 1, 1)
+	gl.PopMatrix()
+end
+
 local function drawPanel(hover)
+	if tab.speedMenu then
+		tab.drawSpeedMenu(hover)
+	end
 	local draw = WG.FlowUI and WG.FlowUI.Draw ---@type table?
 	if draw and draw.Element then
 		draw.Element(left, bottom, left + scale * panelWidth, bottom + scale * panelHeight, 1, 1, 1, 1)
@@ -5600,7 +5668,8 @@ local function drawPanel(hover)
 	end
 	local liveFrame = Spring.GetGameFrame()
 	if replay then
-		box(60, 56, tab.half, hover == "slow" or hover == "normal")
+		box(60, 56, tab.speedMenu, hover == "speed")
+		gl.BeginEnd(GL.TRIANGLES, tab.speedCaret, 106, 36)
 		box(496, 56, tab.fast ~= nil, hover == "fast" or hover == "stopFast")
 		tab.bufferIcon(524, 36, liveFrame, tab.fast ~= nil)
 	end
@@ -5637,7 +5706,12 @@ local function drawPanel(hover)
 		font:SetOutlineColor(0, 0, 0, 0.7)
 	end
 	if replay then
-		hudText(font, "0.5x", 88, 30, 16, "co", 1, 1, 1, 46)
+		hudText(font, tab.previewSpeed .. "x", 81, 30, 16, "co", 1, 1, 1, 33)
+		if tab.speedMenu then
+			for i, speed in ipairs(tab.speeds) do
+				hudText(font, speed .. "x", 90, tab.speedRow(i) + 9, 15, "co", 1, 1, 1, 51)
+			end
+		end
 	end
 	hudText(font, liveLabel, liveX + 49, 38, 14, "co", 1, 1, 1, 48)
 	hudText(font, clockText(liveFrame), liveX + 42, 21, 13, "co", 1, 0.82, 0.5, 68)
@@ -5723,6 +5797,9 @@ end
 
 function widget:MousePress(x, y, button)
 	local item = target(x, y)
+	if item ~= "speed" then
+		tab.speedMenu = false
+	end
 	if not item then
 		return false
 	end
@@ -5731,7 +5808,7 @@ function widget:MousePress(x, y, button)
 			rate = -rate
 			audio.resume()
 		else
-			rate = tab.half and -0.5 or -1
+			rate = -tab.previewSpeed
 			audio.pause()
 		end
 		return true
@@ -5753,15 +5830,16 @@ function widget:MousePress(x, y, button)
 		seek(x)
 	elseif item == "fast" or item == "stopFast" then
 		tab.fastForward()
-	elseif item == "slow" or item == "normal" then
-		tab.half = not tab.half
-		if rate == 0 then
-			audio.resume()
+	elseif item == "speed" then
+		tab.speedMenu = not tab.speedMenu
+	elseif type(item) == "number" then
+		tab.previewSpeed = item
+		if rate ~= 0 then
+			rate = rate < 0 and -item or item
 		end
-		rate = (rate < 0 and -1 or 1) * (tab.half and 0.5 or 1)
 	elseif item == "play" then
 		audio.resume()
-		rate = tab.half and 0.5 or 1
+		rate = tab.previewSpeed
 	elseif item == "pause" then
 		audio.pause()
 		rate = 0
@@ -5782,6 +5860,10 @@ end
 
 function widget:KeyPress(key)
 	if key == 27 and view and eligible() then
+		if tab.speedMenu then
+			tab.speedMenu = false
+			return true
+		end
 		close()
 		return true
 	end
