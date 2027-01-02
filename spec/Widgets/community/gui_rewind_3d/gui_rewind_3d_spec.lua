@@ -1681,6 +1681,88 @@ describe("3D Rewind", function()
 		assert.equal(before + 1, copies)
 	end)
 
+	it("reuses one light-space map for historical terrain and models and drops stale shadows when disabled", function()
+		local widget, _, graphics, env = setupViewer()
+		env.Game.mapSizeX, env.Game.mapSizeZ = 4096, 4096
+		local shadows = 1
+		env.Spring.GetConfigInt = function(key, default)
+			if key == "Shadows" then
+				return shadows
+			end
+			return default
+		end
+		graphics.GetMatrixData = function()
+			return 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 500, 0, 1
+		end
+		local maps, draws, enabled, used = 0, 0, false, false
+		---@cast graphics table
+		graphics.CreateTexture = function(w, h, opts)
+			if opts.format == 0x822D then
+				assert.is_true(w <= 2048 and h == w)
+				maps = maps + 1
+				return "light"
+			end
+			return "image"
+		end
+		graphics.RenderToTexture = function(target)
+			if target == "light" then
+				draws = draws + 1
+			end
+		end
+		graphics.Texture = function(slot, tex)
+			if slot == 3 then
+				enabled = tex == "light"
+			end
+			return true
+		end
+		graphics.FeatureShape = function()
+			used = enabled
+		end
+		widget:DrawPreDecals()
+		assert.is_true(used)
+		assert.is_false(enabled)
+		widget:SettingChanged("Shadows")
+		widget:DrawPreDecals()
+		assert.same({ 1, 2 }, { maps, draws })
+		shadows = 0
+		widget:SettingChanged("Shadows")
+		widget:DrawPreDecals()
+		assert.is_false(used)
+		assert.equal(2, draws)
+	end)
+
+	it("keeps small models casting shadows until they turn into icons and honors the model gamma", function()
+		local widget, _, graphics, env = setupAnimation()
+		env.Game.mapSizeX, env.Game.mapSizeZ = 4096, 4096
+		env.Spring.GetCameraPosition = function()
+			return 0, 4000, 0
+		end
+		env.Spring.GetConfigFloat = function(key, default)
+			if key == "modelGamma" then
+				return 1.3
+			end
+			return default
+		end
+		graphics.GetMatrixData = function()
+			return 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 4000, 0, 1
+		end
+		local gamma, passes = 0, 0
+		graphics.Uniform = function(name, value)
+			if name == "modelGamma" then
+				gamma = value
+			end
+			if name == "shadowPass" and value > 0 then
+				passes = passes + 1
+			end
+		end
+		graphics.Texture = function()
+			return true
+		end
+		widget:DrawPreDecals()
+		assert.equal(1, passes)
+		assert.equal(1.3, gamma)
+	end)
+
 	it("hides current ground shadows until Escape or loss of full vision", function()
 		local widget, state = setupViewer()
 		assert.equal(0, state.density)

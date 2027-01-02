@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.21.0",
+		version = "0.22.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -56,7 +56,7 @@ local heightsDirty = true
 local setMatrix = gl.UniformMatrix
 ---@cast setMatrix +fun(location: integer, ...: number?)
 local sceneFrame ---@type number?
-local shadowMask ---@type string?
+local shadowMap ---@type string?
 local shader ---@type integer?
 local shadowDensity ---@type number?
 local width, height, vpx, vpy = Spring.GetViewGeometry()
@@ -137,9 +137,9 @@ local function releaseTexture()
 		gl.DeleteTexture(groundImage)
 		groundImage = nil
 	end
-	if shadowMask then
-		gl.DeleteTexture(shadowMask)
-		shadowMask = nil
+	if shadowMap then
+		gl.DeleteTexture(shadowMap)
+		shadowMap = nil
 	end
 	if scene then
 		gl.DeleteTexture(scene)
@@ -1724,7 +1724,9 @@ local function createShader()
 	shader = gl.CreateShader({
 		vertex = [[
 			#version 150 compatibility
-			uniform mat4 viewInv, viewProj;
+			uniform mat4 viewInv;
+			uniform vec4 lightGrid; // center on y=0, inverse span, world units per texel
+			out vec3 world;
 			uniform vec4 origin; // model base and height
 			out vec3 relative;
 			out float modelHeight;
@@ -1755,17 +1757,12 @@ local function createShader()
 					offset = ground(origin.xz) - origin.y;
 					eye.xyz += transpose(mat3(viewInv)) * vec3(0.0, offset, 0.0);
 				}
+				world = (viewInv * eye).xyz;
 				if (shadowPass > 0.0) {
-					// Project each vertex along the sun ray, correcting for the slope at the landing point.
-					vec3 world = (viewInv * eye).xyz;
-					vec2 slope = sun.xz / max(sun.y, 0.25);
-					vec2 pos = world.xz - slope * max(0.0, world.y - ground(world.xz));
-					pos = world.xz - slope * max(0.0, world.y - ground(pos));
-					relative = vec3(pos.x, 0.0, pos.y);
-					gl_Position = viewProj * vec4(pos.x, ground(pos) + 0.6, pos.y, 1.0);
+					vec2 projected = world.xz - world.y * sun.xz / max(sun.y, 0.1);
+					gl_Position = vec4((projected - lightGrid.xy) * (2.0 * lightGrid.z), 0.5, 1.0);
 					return;
 				}
-				vec3 world = (viewInv * eye).xyz;
 				relative = world - origin.xyz;
 				relative.y -= offset;
 				terrainShade = 0.0;
@@ -1786,14 +1783,18 @@ local function createShader()
 		]],
 		fragment = [[
 			#version 150 compatibility
-			uniform sampler2D diffuse, material, normalMap, mask, terrain;
+			uniform sampler2D diffuse, material, normalMap, mask, terrain, sceneDepth;
+			uniform mat4 shadowInverseVP;
+			uniform int clip01;
+			uniform vec4 lightGrid;
+			in vec3 world;
 			uniform float hasTerrain;
 			uniform samplerCube environment;
 			uniform vec4 team; // w is 1 for units, 0 for scenery and -1 for rocks
 			uniform vec3 sun, ambient, sunlight, specular;
 			uniform vec4 tonemap; // BAR's curve coefficients A to D
 			uniform vec4 grade; // curve coefficient E, environment ambient, sun and exposure multipliers
-			uniform float shadowPass, hasNormal, selfShadow;
+			uniform float shadowPass, hasNormal, selfShadow, modelGamma;
 			in vec2 uv;
 			in vec3 normal, tangent, toEye;
 			in float occlusion, terrainShade;
@@ -1844,14 +1845,36 @@ local function createShader()
 			}
 
 			vec3 reflection(vec3 dir, float lod) {
-				vec3 rgb = textureLod(environment, dir, lod).rgb;
+				vec3 rgb = texture(environment, dir, lod).rgb;
+				if (modelGamma != 1.0) rgb = pow(rgb, vec3(modelGamma));
 				return rgb * (1.0 + 0.4 * smoothstep(0.55, 1.0, dot(rgb, vec3(0.2126, 0.7152, 0.0722))));
+			}
+
+			// Compare each sample before filtering so high casters cannot bleed into gaps.
+			float blocked(vec3 pos, float bias) {
+				if (lightGrid.z == 0.0) return 0.0;
+				vec2 projected = pos.xz - pos.y * sun.xz / max(sun.y, 0.1);
+				vec2 st = (projected - lightGrid.xy) * lightGrid.z + 0.5;
+				vec2 size = vec2(textureSize(mask, 0));
+				vec2 p = st * size - 0.5;
+				ivec2 base = ivec2(floor(p));
+				if (any(lessThan(base, ivec2(0))) || any(greaterThanEqual(base + 1, ivec2(size)))) return 0.0;
+				vec4 heights = vec4(texelFetch(mask, base, 0).r,
+					texelFetch(mask, base + ivec2(1, 0), 0).r,
+					texelFetch(mask, base + ivec2(0, 1), 0).r,
+					texelFetch(mask, base + ivec2(1, 1), 0).r);
+				vec4 shade = step(vec4(max(0.0, pos.y) + bias), heights);
+				vec2 f = fract(p);
+				float coverage = mix(mix(shade.x, shade.y, f.x), mix(shade.z, shade.w, f.x), f.y);
+				// Shallow camera angles can see beyond the fitted light volume.
+				vec2 edge = abs(st - 0.5);
+				return coverage * (1.0 - smoothstep(0.46, 0.5, max(edge.x, edge.y)));
 			}
 
 			// The lighting model, filmic curve and final gain of BAR's own unit material (cus_gl4).
 			vec3 illuminate(vec3 base, vec3 surface, vec3 n, vec3 eye, float ao) {
 				float metal = clamp(surface.g, 0.0, 1.0);
-				float rough = clamp(surface.b, 0.08, 1.0);
+				float rough = clamp(surface.b, 0.04, 1.0);
 				float rough2 = rough * rough;
 				float rough4 = rough2 * rough2;
 				vec3 h = normalize(eye + sun);
@@ -1871,18 +1894,27 @@ local function createShader()
 				float ggx = nDotL * (nDotV * (1.0 - rough2) + rough2) + nDotV * (nDotL * (1.0 - rough2) + rough2);
 				float d = (nDotH * rough4 - nDotH) * nDotH + 1.0;
 				vec3 shine = f * (ggx > 0.0 ? 0.5 / ggx : 0.0) * (rough4 / (d * d)) * compensation;
-				vec3 lamp = dot(specular, vec3(1.0)) > dot(sunlight, vec3(1.0)) ? specular : sunlight;
-				float lightSide = mix(1.0, smoothstep(0.0, 0.35, facing), selfShadow);
+				const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+				vec3 lamp = dot(specular, luma) > dot(sunlight, luma) ? specular : sunlight;
+				// Allow for half-float rounding at high elevations and for sloped faces.
+				float bias = max(0.35, world.y * 0.0005) + lightGrid.w * (1.0 - nDotL);
+				// Direct light is blocked once, even under both a ridge and a building.
+				// Ambient reflections and emissive panels remain visible in the shade.
+				float visible = min(1.0 - blocked(world, bias), smoothstep(0.0, 0.35, facing));
+				float lightSide = min(1.0 - terrainShade, mix(1.0, visible, selfShadow));
 				vec3 lit = lamp * grade.z * ((1.0 - f) * (1.0 - metal) * base + shine) * nDotL * lightSide;
 
 				f = f0 + (max(f90 - vec3(rough), f0) - f0) * fresnel;
 				float blurred = log2(float(textureSize(environment, 0).x));
 				vec3 dir = mix(reflect(-eye, n), n, rough4);
-				vec3 mirror = mix(reflection(dir, max(blurred - 4.0, 0.0) * rough), reflection(dir, blurred - 1.0), rough);
-				lit += (1.0 - f) * (1.0 - metal) * mix(ambient, reflection(n, blurred), grade.y) * base * ao;
+				// Use BAR's screen-relative mip bias. Retain a little indirect light
+				// on rough surfaces to approximate the missing post-processing pass.
+				vec3 mirror = reflection(dir, max(blurred - 4.0, 0.0) * rough) * (1.0 - rough * 0.88);
+				lit += (1.0 - f) * (1.0 - metal) * ambient * (1.0 - grade.y * 0.25) * base * ao;
 				lit += mirror * (f0 * brdf.x + f90 * brdf.y) * ao * compensation;
 				lit = (lit + surface.r * base) * grade.w;
-				return 1.5 * lit * (tonemap.x * lit + tonemap.y) / (lit * (tonemap.z * lit + tonemap.w) + grade.x);
+				vec3 mapped = lit * (tonemap.x * lit + tonemap.y) / (lit * (tonemap.z * lit + tonemap.w) + grade.x);
+				return 1.5 * (modelGamma == 1.0 ? mapped : pow(mapped, vec3(1.0 / modelGamma)));
 			}
 
 			// BAR cus_gl4 construction bands. Use the viewed frame for both the grid and pulse.
@@ -1913,22 +1945,23 @@ local function createShader()
 
 			void main() {
 				if (shadowPass < 0.0) {
-					vec2 d = 0.45 / vec2(textureSize(mask, 0));
-					float coverage = texture(mask, uv + d).r + texture(mask, uv - d).r
-						+ texture(mask, uv + vec2(d.x, -d.y)).r + texture(mask, uv + vec2(-d.x, d.y)).r;
-					color = vec4(0.02, 0.025, 0.04, -shadowPass * coverage * 0.25);
+					float depth = texture(sceneDepth, uv).r;
+					if (depth >= 1.0) discard;
+					float z = clip01 == 1 ? depth : depth * 2.0 - 1.0;
+					vec4 projected = shadowInverseVP * vec4(uv * 2.0 - 1.0, z, 1.0);
+					vec3 pos = projected.xyz / projected.w;
+					float coverage = blocked(pos, max(0.5, pos.y * 0.0005));
+					if (hasTerrain > 0.0 && coverage > 0.0) {
+						vec2 st = (pos.xz / 8.0 + 0.5) / vec2(textureSize(terrain, 0));
+						coverage *= 1.0 - smoothstep(0.0, 0.45, textureLod(terrain, st, 0.0).g);
+					}
+					color = vec4(0.02, 0.025, 0.04, -shadowPass * coverage);
 					return;
 				}
-				vec4 extra = texture(material, uv);
+				vec4 extra = texture(material, uv, -0.5);
 				if (extra.a < 0.5) discard;
 				if (shadowPass > 0.0) {
-					// A slope already blocking sunlight also occludes the projected shadow.
-					float coverage = 1.0;
-					if (hasTerrain > 0.0) {
-						vec2 pos = (relative.xz / 8.0 + 0.5) / vec2(textureSize(terrain, 0));
-						coverage -= smoothstep(0.0, 0.45, textureLod(terrain, pos, 0.0).g);
-					}
-					color = vec4(coverage);
+					color = vec4(world.y);
 					return;
 				}
 
@@ -1939,7 +1972,7 @@ local function createShader()
 					n = normalize(mat3(t, cross(n, t), n) * detail);
 				}
 
-				vec4 texel = texture(diffuse, uv);
+				vec4 texel = texture(diffuse, uv, -0.5);
 				float painted = texel.a * max(team.a, 0.0);
 				if (team.a > 1.5) {
 					vec3 preview = mix(texel.rgb, team.rgb, texel.a);
@@ -1948,6 +1981,7 @@ local function createShader()
 					return;
 				}
 				vec3 base = mix(texel.rgb, team.rgb, painted);
+				if (modelGamma != 1.0) base = pow(base, vec3(modelGamma));
 				vec3 eye = normalize(toEye);
 				float nearby = 1.0 - smoothstep(900.0, 3500.0, length(toEye));
 				vec3 soil = vec3(0.33, 0.30, 0.26);
@@ -1959,9 +1993,7 @@ local function createShader()
 				}
 				// Scenery has no vertex AO encoded in its UVs.
 				float ao = mix(1.0, occlusion, max(team.a, 0.0));
-				// Emissive panels keep glowing in terrain shadow.
-				vec3 rgb = illuminate(base, surface, n, eye, ao) * (1.0 - terrainShade * (1.0 - surface.r) * 0.94);
-				if (team.a > 0.0) rgb += base * surface.r * 0.42;
+				vec3 rgb = illuminate(base, surface, n, eye, ao);
 				if (team.w < 0.0) {
 					// Preserve the map's ore colour while keeping the shaded facets dark.
 					float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -2000,6 +2032,8 @@ local function createShader()
 			terrain = 4,
 			environment = 5,
 			mapPicture = 6,
+			sceneDepth = 7,
+			clip01 = Platform and Platform.glSupportClipSpaceControl and 1 or 0,
 		},
 	})
 	if not shader or shader == 0 then
@@ -2020,7 +2054,8 @@ local function createShader()
 		"gameFrame",
 		"burstCount",
 		"viewInv",
-		"viewProj",
+		"shadowInverseVP",
+		"lightGrid",
 		"sun",
 		"ambient",
 		"sunlight",
@@ -2028,6 +2063,7 @@ local function createShader()
 		"team",
 		"tonemap",
 		"grade",
+		"modelGamma",
 		"selfShadow",
 		"hasNormal",
 		"hasTerrain",
@@ -4470,7 +4506,8 @@ local function collectUnits(state)
 							unit.tilt, unit.axisX, unit.axisZ = math.deg(math.acos(ny)), nz, -nx
 						end
 					end
-					unit.shadow = y >= 0 and distanceSq < (def.radius * 110) ^ 2
+					-- Let the model-to-icon transition decide when the shadow disappears.
+					unit.shadow = y >= 0
 					castShadows = castShadows or unit.shadow
 				end
 			end
@@ -4623,7 +4660,7 @@ function motion.drawPlans()
 	gl.Culling(false)
 end
 
-local function drawMask(count)
+local function drawShadowMap(count)
 	gl.Clear(GL.COLOR_BUFFER_BIT, 0, 0, 0, 0)
 	gl.LoadMatrix(groundCamera.view)
 	gl.Uniform(uniforms.anchor, 0)
@@ -4632,31 +4669,53 @@ local function drawMask(count)
 	drawModels(count, true)
 end
 
--- Merge silhouettes before compositing. Overlapping parts must not darken
--- the ground twice, and projected shadows must never erase another model.
-local function drawShadows(count, strength)
-	shadowMask = shadowMask
-		or gl.CreateTexture(math.ceil(width / 2), math.ceil(height / 2), {
-			fbo = true,
-			min_filter = GL.LINEAR,
-			mag_filter = GL.LINEAR,
-			wrap_s = GL.CLAMP_TO_EDGE,
-			wrap_t = GL.CLAMP_TO_EDGE,
-		})
-	if not shadowMask or not gl.Texture(4, groundHeights or "$heightmap") then
+-- A single-channel height map along the sun rays. MAX keeps the nearest
+-- caster without a separate depth attachment or another model draw.
+local function drawShadows(count, strength, sx, sy, sz)
+	local camera = groundCamera
+	if not groundDepth or camera.focal <= 0 then
 		return
 	end
+	local resolution = math.min(2048, math.max(1024, width))
+	shadowMap = shadowMap
+		or gl.CreateTexture(resolution, resolution, {
+			fbo = true,
+			format = 0x822D, -- GL_R16F
+			min_filter = GL.NEAREST,
+			mag_filter = GL.NEAREST,
+		})
+	if not shadowMap or not gl.Texture(4, groundHeights or "$heightmap") then
+		return
+	end
+	-- Snap the center to whole texels so camera translation doesn't move
+	-- the sample grid across stationary geometry.
+	local inv = camera.inverse
+	---@cast inv Matrix4x4
+	local distance = camera.zoom
+	local span = math.max(512, distance * math.max(width, height) / camera.focal * 1.45)
+	local step = span / resolution
+	local y = (inv[14] - inv[10] * distance) / math.max(sy, 0.1)
+	local x = inv[13] - inv[9] * distance - sx * y
+	local z = inv[15] - inv[11] * distance - sz * y
+	gl.Uniform(uniforms.lightGrid, math.floor(x / step) * step, math.floor(z / step) * step, 1 / span, step)
 	gl.DepthTest(false)
 	gl.DepthMask(false)
 	gl.Uniform(uniforms.shadowPass, 1)
-	gl.RenderToTexture(shadowMask, drawMask, count)
-	gl.Texture(4, false)
-	gl.Uniform(uniforms.shadowPass, -strength)
-	gl.Texture(3, shadowMask)
-	gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
-	gl.TexRect(-1, -1, 1, 1, 0, 0, 1, 1)
+	gl.Blending(GL.ONE, GL.ONE)
+	gl.BlendEquation(GL.MAX)
+	gl.RenderToTexture(shadowMap, drawShadowMap, count)
+	gl.BlendEquation(GL.FUNC_ADD)
+	gl.Texture(3, shadowMap)
+	if strength > 0 then
+		gl.Uniform(uniforms.shadowPass, -strength)
+		setMatrix(uniforms.shadowInverseVP, "viewprojectioninverse")
+		gl.Texture(7, groundDepth)
+		gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
+		gl.TexRect(-1, -1, 1, 1, 0, 0, 1, 1)
+		gl.Texture(7, false)
+	end
 	gl.Blending(false)
-	gl.Texture(3, false)
+	gl.Texture(4, false)
 	gl.Uniform(uniforms.shadowPass, 0)
 end
 
@@ -4778,11 +4837,16 @@ local function drawScene(state, program)
 	gl.Uniform(uniforms.sun, sx, sy, sz)
 	gl.Uniform(uniforms.hasTerrain, groundHeights and 1 or 0)
 	local unitDensity = gl.GetSun("shadowDensity", "unit") or 0
-	local strength = math.min(0.55, (shadowDensity or unitDensity) * 0.70)
+	local strength = math.min(0.55, (shadowDensity or unitDensity) * 0.68)
 	local shadows = Spring.GetConfigInt("Shadows", 1)
-	if (castShadows or rocks.count + scenery.count > 0) and sy > 0 and strength > 0 and shadows > 0 then
-		setMatrix(uniforms.viewProj, unpack(groundCamera.vp))
-		drawShadows(count, strength)
+	gl.Uniform(uniforms.lightGrid, 0, 0, 0, 0)
+	if
+		(castShadows or rocks.count + scenery.count > 0)
+		and sy > 0
+		and (strength > 0 or unitDensity > 0)
+		and shadows > 0
+	then
+		drawShadows(count, strength, sx, sy, sz)
 	end
 	gl.Uniform(uniforms.ambient, gl.GetSun("ambient", "unit"))
 	gl.Uniform(uniforms.sunlight, gl.GetSun("diffuse", "unit"))
@@ -4804,6 +4868,7 @@ local function drawScene(state, program)
 		setting("unitExposureMult", 1.0)
 	)
 	gl.Uniform(uniforms.selfShadow, unitDensity)
+	gl.Uniform(uniforms.modelGamma, math.max(0.1, setting("modelGamma", 1.0)))
 	gl.Texture(5, "$reflection")
 	gl.Uniform(uniforms.gameFrame, frame)
 	lightImpacts(state)
@@ -4821,7 +4886,10 @@ local function drawScene(state, program)
 	end
 	drawFeatures(scenery)
 	drawFeatures(rocks)
+	gl.Culling(GL.BACK)
 	drawModels(count, false)
+	gl.Culling(false)
+	gl.Texture(3, false)
 	motion.drawPlans()
 	if effectShader then
 		gl.DepthMask(false)
