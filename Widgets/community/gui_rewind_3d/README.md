@@ -31,7 +31,7 @@ The historical player list is read-only. It needs the built-in AdvPlayersList wi
 
 Unit animations, nano emissions, EMP and shield charge are recorded for up to five minutes. The nearest units get detailed animations. Solar panels, factory doors and retractable weapons are sampled twice per second even away from the camera. Nano particles are reconstructed from the recorded positions. Other units face the way they did, walk with a cycle learned from their type and turn their weapon towards their target, so their steps and aim are approximate. Some shots may be missing or approximate.
 
-Aircraft use recorded altitude and orientation at two samples per second, with interpolation for takeoff, turns and landing. The first 512 aircraft in the PIP list can use this detail. Other aircraft fall back to their nominal flying height. Up to 128 units per sample get finer health and progress values, with construction first. Older, thinned samples use PIP's original values.
+Aircraft use recorded position and orientation at two samples per second, with interpolation for takeoff, turns and landing. The first 512 aircraft in the PIP list can use this detail. Other aircraft fall back to their nominal flying height. Up to 128 units per sample get finer health and progress values, with construction first. Older, thinned samples use PIP's original values.
 
 Queued buildings appear as translucent previews until construction occupies the site. The viewer estimates time remaining from the preceding second of detailed progress samples. When that history is missing, the estimate disappears.
 
@@ -39,7 +39,7 @@ Wind turbines share one reference pose per type. Each rotor spins according to t
 
 ### Memory and detail
 
-The widget packs builder emissions into 32-bit floats. It keeps up to 10 samples per second for nearby poses, emissions, shield charge and EMP. When memory use rises, it discards intermediate samples starting at the oldest end of the five-minute window. Playback interpolates poses and reconstructs particle streams between retained samples. PIP positions and the shared timeline are unchanged.
+The widget packs builder emissions into 16-bit fields whenever both endpoints fit the map range. It falls back to 32-bit floats for larger coordinates. It keeps up to 10 samples per second for nearby poses, emissions, shield charge and EMP. When memory use rises, it discards intermediate samples starting at the oldest end of the five-minute window. Playback interpolates poses and reconstructs particle streams between retained samples. The original PIP data and shared timeline are unchanged.
 
 | Trigger (either value) | Full detail | 2 samples/s | 1 sample/s |
 | --- | --- | --- | --- |
@@ -53,6 +53,12 @@ In a local 8v8 Esker Creek replay at minute 20 (about 2,320 units), estimated re
 Version 0.11.0 adds at most 4.69 MiB of packed flight samples and 2.93 MiB of packed health and progress samples over five minutes, before Lua overhead. The electrical effect and map edge add no history samples.
 
 Version 0.12.0 checks the first six commands of each non-factory builder twice per second and keeps at most 64 building previews per sample. Five packed 16-bit fields per preview take at most 375 KiB over five minutes before Lua overhead. All turbines share one wind bearing per half-second sample. Rotor animation needs no per-turbine pose history.
+
+Version 0.13.0 stores nearby mobile positions with the corresponding poses and aircraft positions with their flight samples. Half-elmo X/Z values cost four bytes per position. In the detailed interval, up to 128 PIP projectiles per sample get height and vertical velocity. Each uses eight bytes, at most 2.93 MiB over five minutes before thinning. Coarse playback falls back to PIP for these paths. Recorded sounds supply muzzle and impact positions even during silent playback. Smoke, beam duration and fusion glows are approximations.
+
+A compact builder emission uses 18 bytes instead of 36. At 128 continuous emitters and 10 samples per second this saves up to 6.59 MiB of payload over five minutes before thinning. The precision is a quarter of an elmo per coordinate, with float fallback for positions outside the compact range.
+
+In an 8v8 Carrot Mountains replay at 31:00 (2,570 units), estimated retained detail including motion fell from 64.86 MiB in 0.12.0 to 60.24 MiB in 0.13.0. Builder emissions fell from 9.84 to 4.88 MiB and projectile heights used 0.33 MiB. The new run retained 202 seconds at full rate, then 71 seconds at two samples per second and 27 at one. These intervals vary with the workload. The highest one-minute sample across all Lua states rose from 376 to 397 MiB. Whole-process resident memory at 31:00 was about 6.7 GiB in both runs.
 
 ## Manual installation
 

@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.12.0",
+		version = "0.13.0",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -404,6 +404,16 @@ do
 			log[slot] = row
 		end
 		return row
+	end
+
+	-- Share the exact 3D positions with the renderer, even when playback is muted.
+	function audio.events(store, f)
+		if source == store and f >= start and f > latest - slots then
+			local row = log[f % slots]
+			if row and row.frame == f then
+				return row
+			end
+		end
 	end
 
 	-- Positive weapon IDs denote shots, negative IDs denote impacts.
@@ -969,6 +979,8 @@ end
 
 local uniforms = {}
 
+local poseStep = 3
+
 -- PIP stores only X/Z for weapon effects. Expand their segments towards the camera
 -- in view space, using the same game frame for seeks, pauses and reverse playback.
 local effectShader ---@type integer?
@@ -1031,6 +1043,7 @@ local function createEffectShader()
 				float radius = gl_MultiTexCoord0.z;
 				if (age < 0.0) {
 					vec2 dir = (gl_ModelViewMatrix * vec4(gl_MultiTexCoord1.xyz, 0.0)).xy;
+					if (age == -4.0) radius *= 1.0 - 0.72 * uv.x;
 					if (age == -3.0) radius *= 0.15 + 0.85 * uv.x;
 					point.xy += vec2(-dir.y, dir.x) * (radius * uv.y / max(0.01, length(dir)));
 				} else {
@@ -1047,6 +1060,11 @@ local function createEffectShader()
 			out vec4 color;
 			void main() {
 				if (age < 0.0) {
+					if (age == -4.0) {
+						float opacity = tint.a * uv.x * exp(-3.0 * uv.y * uv.y);
+						color = vec4(tint.rgb * opacity, opacity);
+						return;
+					}
 					if (age == -3.0) {
 						float glow = 0.42 * exp(-3.0 * uv.y * uv.y) * (1.0 - uv.x);
 						color = vec4(tint.rgb * glow, 0.0);
@@ -1056,6 +1074,18 @@ local function createEffectShader()
 					float halo = exp(-5.0 * uv.y * uv.y);
 					float fade = age < -1.0 ? 0.12 + 0.88 * uv.x * uv.x : 1.0;
 					color = vec4((vec3(core) + tint.rgb * halo) * tint.a * fade, 0.0);
+					return;
+				}
+				if (age > 24.0) {
+					// Fusion plasma. The outer halo is additive, the luminous core occludes the bowl.
+					vec2 p=uv*1.6;
+					float r=length(p);
+					float a=atan(p.y,p.x);
+					float t=age-25.0;
+					float waves=sin(a*6.0+t*1.7+4.0*sin(p.y*7.0+t)) * sin(r*18.0-t*2.4);
+					float core=1.0-smoothstep(0.89,1.02,r+0.035*waves);
+					vec3 light=mix(tint.rgb,vec3(1.0),0.42+0.32*waves);
+					color=vec4(core*light*(1.05+0.7*pow(min(r,1.0),4.0))+tint.rgb*0.29*exp(-r*r),core);
 					return;
 				}
 				if (age > 16.0) {
@@ -1089,8 +1119,9 @@ local function createEffectShader()
 				float plume = (1.0 - smoothstep(0.18, 0.94, r)) * (1.0 - age);
 				float fire = max(0.0, 1.0 - age * 2.4);
 				vec3 flame = mix(vec3(1.0, 0.29, 0.035), vec3(1.0, 0.95, 0.67), fire * plume);
-				float smoke = plume * (1.0 - fire) * 0.52;
-				color = vec4(flame * (2.1 * fire * plume) + vec3(0.16, 0.14, 0.13) * smoke, smoke);
+				float billow = 0.8 + 0.2 * sin(10.0*p.x + cos(6.0*p.y)) * sin(4.0*p.y);
+				float smoke = plume * (1.0 - fire) * 0.78 * billow;
+				color = vec4(flame * (2.1 * fire * plume) + vec3(0.36, 0.34, 0.32) * smoke, smoke);
 			}
 		]],
 	})
@@ -1152,16 +1183,107 @@ local function lightImpacts(state)
 	gl.UniformInt(uniforms.burstCount, count)
 end
 
+-- Accessing WeaponDef.visuals builds a Lua table in Recoil. Read it once
+-- per weapon instead of allocating one per projectile on every draw.
+motion.visuals = {}
+function motion.style(id)
+	if not id then
+		return
+	end
+	local style = motion.visuals[id]
+	if style == nil then
+		local weapon = WeaponDefs[id]
+		style = weapon and weapon.visuals or false
+		motion.visuals[id] = style
+	end
+	return style
+end
+
+-- Supplement PIP's filtered, planar events with the existing sound ring.
+-- The row cap and the separate draw budget keep barrages bounded.
+function motion.drawFire(store)
+	local budget = 160 ---@type number
+	local now = math.floor(frame)
+	for f = now, now - 44, -1 do
+		local row = audio.events(store, f)
+		if row then
+			local age = frame - f
+			for i = 1, row.n, 4 do
+				local id, x, y, z = row[i], row[i + 1], row[i + 2], row[i + 3]
+				if id < 0 then
+					local size = impactSize(-id)
+					-- Instant beams record their origin immediately before the hit.
+					local span = 0 ---@type number
+					if i > 4 and row[i - 4] == -id then
+						local weapon = WeaponDefs[-id]
+						if weapon and weapon.type == "BeamLaser" then
+							span = math.max(5, (weapon.beamtime or 0) * fps)
+						end
+					end
+					if age < span then
+						local ox, oy, oz = row[i - 3], row[i - 2] + 16, row[i - 1]
+						local reach = math.sqrt((x - ox) ^ 2 + (y - oy) ^ 2 + (z - oz) ^ 2) * 0.5
+						if isSphereInView((x + ox) * 0.5, (y + oy) * 0.5, (z + oz) * 0.5, reach) then
+							local style = motion.style(-id)
+							gl.Color(
+								style and style.colorR or 1,
+								style and style.colorG or 0.15,
+								style and style.colorB or 0.05,
+								math.min(1, (span - age) / 3)
+							)
+							streak(ox, oy, oz, x, y, z, 5, -1)
+							budget = budget - 1
+						end
+					end
+					local life = math.min(45, 26 + size * 0.65)
+					if age < life and isSphereInView(x, y, z, size * 2) then
+						local t = age / life
+						impact(x, y + size * (0.18 + 0.85 * t), z, size * (0.94 + 1.3 * t), t)
+						budget = budget - 1
+						if age < 9 then
+							gl.Color(1, 0.62, 0.28, 1 - age / 9)
+							impact(x, y + size * 0.32, z, size * 3, 20)
+							budget = budget - 1
+						end
+					end
+				elseif age < 4 and isSphereInView(x, y, z, 36) then
+					gl.Color(1, 0.75, 0.4, 1 - age / 4)
+					impact(x, y, z, math.min(42, impactSize(id) * 1.5), 20)
+					budget = budget - 1
+				end
+				if budget < 3 then
+					return 160 - budget
+				end
+			end
+		end
+	end
+	return 160 - budget
+end
+
+-- PIP and the audio ring can describe the same impact. Preserve the PIP
+-- fallback when a batch exceeded the audio cap or predates the ring.
+function motion.hasHit(store, hit)
+	local row = audio.events(store, hit.frame)
+	if row then
+		for i = 1, row.n, 4 do
+			if row[i] == -hit.weaponDefID and math.abs(row[i + 1] - hit.x) < 2 and math.abs(row[i + 3] - hit.z) < 2 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 ---@param state PipHistoryView
 local function drawEffects(state)
 	-- Bound the immediate-mode work in large battles. Only visible effects count.
-	local budget = 384
+	local budget = 384 - motion.drawFire(state.store) ---@type number
 	for i = state.explosionCount or 0, 1, -1 do
 		local hit = state.explosions[i]
 		local age = (frame - hit.frame) / 24
 		local size = impactSize(hit.weaponDefID)
 		local y = getGroundHeight(hit.x, hit.z) + size * (0.25 + 0.8 * age)
-		if isSphereInView(hit.x, y, hit.z, size) then
+		if isSphereInView(hit.x, y, hit.z, size) and not motion.hasHit(state.store, hit) then
 			impact(hit.x, y, hit.z, size * (0.55 + age * 0.75), age)
 			budget = budget - 1
 			if budget <= 0 then
@@ -1171,8 +1293,7 @@ local function drawEffects(state)
 	end
 	for i = state.beamCount or 0, 1, -1 do
 		local beam = state.beams[i]
-		local w = WeaponDefs[beam.weaponDefID]
-		local style = w and w.visuals
+		local style = motion.style(beam.weaponDefID)
 		local fade = 1 - (frame - beam.frame) / 8
 		if fade > 0 then
 			local y = getGroundHeight(beam.ox, beam.oz) + 32
@@ -1195,13 +1316,33 @@ local function drawEffects(state)
 			end
 		end
 	end
+	local heights, indices = motion.shotHeights(state)
 	for i = 1, state.projectileCount or 0 do
 		local p = state.projectiles[i]
-		local y = getGroundHeight(p.x, p.z) + 16
+		local n = indices and p.id and indices[p.id - 32768]
+		local y, vy
+		if heights and n and heights[n + 1] == p.weaponDefID then
+			vy = heights[n + 3] / 64
+			y = heights[n + 2] * 0.5 + vy * (frame % poseStep)
+		else
+			y, vy = getGroundHeight(p.x, p.z) + 16, 0
+		end
 		if isSphereInView(p.x, y, p.z, 42) then
-			local trail = math.min(1.5, 40 / math.max(1, math.sqrt(p.dirX ^ 2 + p.dirZ ^ 2)))
-			gl.Color(1, 0.52, 0.16, p.alpha)
-			streak(p.x - p.dirX * trail, y, p.z - p.dirZ * trail, p.x, y, p.z, 4, -2)
+			local trail = math.min(1.5, 40 / math.max(1, math.sqrt(p.dirX ^ 2 + p.dirZ ^ 2 + vy ^ 2)))
+			local style = motion.style(p.weaponDefID)
+			if style and style.colorR and style.colorR + style.colorG + style.colorB > 0.05 then
+				gl.Color(style.colorR, style.colorG, style.colorB, p.alpha)
+			else
+				gl.Color(1, 0.52, 0.16, p.alpha)
+			end
+			streak(p.x - p.dirX * trail, y - vy * trail, p.z - p.dirZ * trail, p.x, y, p.z, 4, -2)
+			if style and style.smokeTrail and budget > 1 then
+				-- A short fading exhaust, reconstructed from the recorded velocity.
+				gl.Color(0.62, 0.59, 0.56, p.alpha * 0.38)
+				local length = trail * 3
+				streak(p.x - p.dirX * length, y - vy * length, p.z - p.dirZ * length, p.x, y, p.z, 9, -4)
+				budget = budget - 1
+			end
 			budget = budget - 1
 			if budget <= 0 then
 				return
@@ -1685,7 +1826,6 @@ end
 
 -- PIP supplies the timeline and positions. Keep a separate, bounded ring of
 -- model-space poses, independent of whether the rewind panel is open.
-local poseStep = 3
 local poseSlots = math.ceil(300 * fps / poseStep)
 local maxUnits, maxPieces, maxLists = 112, 1152, 6144
 local poseStore ---@type PipHistoryStore?
@@ -1736,10 +1876,10 @@ function detail.thin(edge, limit, step)
 		if tick and tick.frame == f then
 			if f % step ~= 0 then
 				detail.remove(slot)
-			elseif tick.vitals then
-				-- Coarse playback already uses PIP's more frequent health updates.
-				local size = 32 + #tick.vitals
-				tick.vitals = nil
+			elseif tick.vitals or tick.shots then
+				-- PIP takes over health and projectile paths in coarse playback.
+				local size = (tick.vitals and 32 + #tick.vitals or 0) + (tick.shots and 32 + #tick.shots or 0)
+				tick.vitals, tick.shots = nil, nil
 				tick.cost, detail.bytes = tick.cost - size, detail.bytes - size
 			end
 		end
@@ -1779,7 +1919,8 @@ local function clearPoses()
 	samples, candidates, births, generators = {}, {}, {}, {}
 	builders, switchable, empWatch = {}, {}, {}
 	poseStore, lastSample = nil, -1
-	detail.lastVitals, detail.data, detail.indices, detail.earlier = nil, nil, nil, {}
+	detail.lastPacked, detail.data, detail.indices, detail.earlier = nil, nil, nil, {}
+	detail.shotCache = {}
 	detail.bytes, detail.coarse, detail.sparse, detail.level, detail.decoded = 0, 0, 0, 0, {}
 	motion.from, motion.to = { heading = {}, aim = {}, plane = {} }, { heading = {}, aim = {}, plane = {} }
 	motion.ticks, motion.anchors = {}, {}
@@ -1866,7 +2007,7 @@ local function cacheModel(id, defID)
 		end
 	end
 	listCount = listCount + drawn
-	local model = { pieces = pieces, lists = lists, buffer = {} }
+	local model = { pieces = pieces, lists = lists, buffer = {}, mobile = def.speed > 0 and not def.isBuilding }
 	if (def.windGenerator or 0) > 0 then
 		model.rotor = slots.blades or slots.fan
 		model.vertical = def.name == "legwin"
@@ -1943,6 +2084,15 @@ local function recordPose(id, defID, model)
 		buf[n + 5], buf[n + 6], buf[n + 7], buf[n + 8] = motion.quaternion(a, d, g, b, e, h, c, f, j, s)
 		n = n + 8
 	end
+	-- The PIP predictor can miss a sudden turn by several elmos. Piggyback
+	-- two half-elmo coordinates on mobile poses using the position already read.
+	if model.mobile then
+		if ux >= 0 and uz >= 0 and ux < 32767.75 and uz < 32767.75 then
+			buf[n + 1], buf[n + 2] = math.floor(ux * 2 + 0.5) - 32768, math.floor(uz * 2 + 0.5) - 32768
+		else
+			buf[n + 1], buf[n + 2] = nil, nil
+		end
+	end
 	return packPose(buf)
 end
 
@@ -1995,16 +2145,15 @@ function detail.recordVitals(tick, store)
 end
 
 ---@return table?, table?
-function detail.readVitals(tick, cache)
-	local packed = tick and tick.vitals
+function detail.readGroups(packed, cache)
 	if packed then
-		if packed ~= cache.lastVitals then
+		if packed ~= cache.lastPacked then
 			local data = unpackPose(packed, 1, -1)
 			local indices = {}
 			for i = 1, #data, 4 do
 				indices[data[i]] = i
 			end
-			cache.lastVitals, cache.data, cache.indices = packed, data, indices
+			cache.lastPacked, cache.data, cache.indices = packed, data, indices
 		end
 		return cache.data, cache.indices
 	end
@@ -2102,6 +2251,7 @@ local nanoStride, maxStreams, maxFlight = 9, 128, 60
 local function recordNano(tick)
 	local n = 0
 	local streams = detail.streams
+	local compact = packPose ~= nil and unpackPose ~= nil
 	for id, defID in pairs(builders) do
 		local target = Spring.GetUnitIsBuilding(id)
 		if target and Spring.GetUnitDefID(id) == defID and (Spring.GetUnitCurrentBuildPower(id) or 0) > 0 then
@@ -2109,12 +2259,20 @@ local function recordNano(tick)
 			local pieces = Spring.GetUnitNanoPieces(id)
 			local x, y, z
 			if pieces and #pieces > 0 then
-				x, y, z = Spring.GetUnitPiecePosDir(id, pieces[1 + (tick.frame / poseStep) % #pieces])
+				local piece = pieces[1 + (tick.frame / poseStep) % #pieces]
+				if piece then
+					x, y, z = Spring.GetUnitPiecePosDir(id, piece)
+				end
 			end
 			if not x then
 				_, _, _, x, y, z = Spring.GetUnitPosition(id, true)
 			end
-			if x and tx then
+			if x and y and z and tx and ty and tz then
+				if compact then
+					local far =
+						math.max(math.abs(x - 8192), math.abs(z - 8192), math.abs(tx - 8192), math.abs(tz - 8192))
+					compact = far < 8191.75 and math.abs(y) < 8191.75 and math.abs(ty) < 8191.75 and id < 65536
+				end
 				streams[n + 1], streams[n + 2], streams[n + 3] = x, y, z
 				streams[n + 4], streams[n + 5], streams[n + 6] = tx, ty, tz
 				streams[n + 7], streams[n + 8] = Spring.GetUnitTeam(id), id
@@ -2130,7 +2288,21 @@ local function recordNano(tick)
 		for i = #streams, n + 1, -1 do
 			streams[i] = nil
 		end
-		tick.streams = VFS.PackF32(streams)
+		-- Quarter-elmo endpoints cover a 16k map. Keep the float path for
+		-- larger maps, out-of-bounds effects and unusual terrain heights.
+		if compact then
+			for i = 1, n, nanoStride do
+				for k = i, i + 5 do
+					streams[k] = math.floor(4 * streams[k] + 0.5) - ((k - i) % 3 == 1 and 0 or 32768)
+				end
+				streams[i + 7] = streams[i + 7] - 32768
+				streams[i + 8] = math.floor(256 * streams[i + 8] + 0.5)
+			end
+			tick.compact = true
+			tick.streams = packPose(streams)
+		else
+			tick.streams = VFS.PackF32(streams)
+		end
 		tick.cost = tick.cost + 32 + #tick.streams
 	end
 end
@@ -2142,11 +2314,40 @@ function motion.pack(list, count)
 	return count > 0 and packPose(list) or nil
 end
 
--- Up to 512 aircraft at 2 Hz, 16 bytes per sample including identity.
+-- PIP already tracks shell IDs and horizontal velocities. Add only the
+-- missing vertical component, without scanning the map for projectiles again.
+detail.shotCache, detail.shots = {}, {}
+function detail.recordShots(tick, store)
+	if not (store.pF and store.pW and packPose and unpackPose) then
+		return
+	end
+	local buf, n = detail.shots, 0
+	for id in pairs(store.pF) do
+		local weapon = store.pW[id]
+		if id >= 0 and id < 65536 and weapon and weapon < 32768 and Spring.GetProjectileDefID(id) == weapon then
+			local _, y = Spring.GetProjectilePosition(id)
+			local _, vy = Spring.GetProjectileVelocity(id)
+			if y and vy and math.abs(y) < 16383 and math.abs(vy) < 511 then
+				buf[n + 1], buf[n + 2], buf[n + 3], buf[n + 4] =
+					id - 32768, weapon, math.floor(y * 2 + 0.5), math.floor(vy * 64 + 0.5)
+				n = n + 4
+				if n >= 128 * 4 then
+					break
+				end
+			end
+		end
+	end
+	if n > 0 then
+		tick.shots = motion.pack(buf, n)
+		tick.cost = tick.cost + 32 + #tick.shots
+	end
+end
+
+-- Up to 512 aircraft at 2 Hz, 20 bytes per sample including identity.
 -- Recoil's model axes are -right, up and front, in that order.
 function motion.recordFlight(n, id, defID)
-	local _, y = Spring.GetUnitPosition(id)
-	if not y or math.abs(y) >= 8192 then
+	local x, y, z = Spring.GetUnitPosition(id)
+	if not x or not y or not z or math.abs(y) >= 8192 then
 		return n
 	end
 	local fx, fy, fz, rx, ry, rz, ux, uy, uz = Spring.GetUnitDirection(id)
@@ -2156,7 +2357,13 @@ function motion.recordFlight(n, id, defID)
 	local buf = motion.flights
 	buf[n + 1], buf[n + 2], buf[n + 3], buf[n + 4] = id, defID, births[id] or 0, y * 4
 	buf[n + 5], buf[n + 6], buf[n + 7], buf[n + 8] = motion.quaternion(-rx, -ry, -rz, ux, uy, uz, fx, fy, fz, 1)
-	return n + 8
+	-- Leave some room for aircraft turning outside the map. Reserve -32768 for fallback.
+	if math.max(math.abs(x - 8192), math.abs(z - 8192)) < 16383.5 then
+		buf[n + 9], buf[n + 10] = math.floor(x * 2 + 0.5) - 16384, math.floor(z * 2 + 0.5) - 16384
+	else
+		buf[n + 9], buf[n + 10] = -32768, -32768
+	end
+	return n + 10
 end
 
 -- Retain a small queue snapshot with the half-second motion samples.
@@ -2204,7 +2411,7 @@ function motion.record(store, f)
 		local def = UnitDefs[defID] ---@type RewindUnitDef?
 		-- IDs and headings share one signed 16-bit stream.
 		if def and id < 32768 then
-			if def.canFly and flightCount < 512 * 8 then
+			if def.canFly and flightCount < 512 * 10 then
 				flightCount = motion.recordFlight(flightCount, id, defID)
 			end
 			if (def.speed or 0) > 0 or def.canFly then
@@ -2379,6 +2586,7 @@ function widget:GameFrame(f)
 	detail.remove(slot)
 	recordEMP(tick)
 	recordNano(tick)
+	detail.recordShots(tick, store)
 	detail.recordVitals(tick, store)
 	samples[slot] = tick
 	-- PIP has no shield history. Sample stationary generators too, independent
@@ -2480,6 +2688,13 @@ local function sampleAt(f)
 	return tick and tick.frame == f and tick or nil
 end
 
+function motion.shotHeights(state)
+	if poseStore and poseStore == state.store and detail.step(frame) == poseStep then
+		local tick = sampleAt(frame - frame % poseStep)
+		return detail.readGroups(tick and tick.shots, detail.shotCache)
+	end
+end
+
 -- Only keep decoded float arrays for one flight window. Reuse the last
 -- recorded emitter in sparse history to avoid flashing streams on and off.
 function detail.emissions(f)
@@ -2490,7 +2705,17 @@ function detail.emissions(f)
 		local cached = detail.decoded[slot]
 		if not cached or cached.tick ~= tick then
 			local decode = VFS.UnpackF32 ---@type fun(data:string, start:integer, count:integer):number[]
-			cached = { tick = tick, values = decode(tick.streams, 1, -1) }
+			local values = (tick.compact and unpackPose or decode)(tick.streams, 1, -1)
+			if tick.compact then
+				for i = 1, #values, nanoStride do
+					for k = i, i + 5 do
+						values[k] = (values[k] + ((k - i) % 3 == 1 and 0 or 32768)) * 0.25
+					end
+					values[i + 7] = values[i + 7] + 32768
+					values[i + 8] = values[i + 8] / 256
+				end
+			end
+			cached = { tick = tick, values = values }
 			detail.decoded[slot] = cached
 		end
 		return cached.values
@@ -2617,6 +2842,15 @@ local function applyPose(unit, id)
 		b = a
 	end
 	local t = (frame - f) / step
+	local tail = 5 + #model.lists * 8
+	if step == poseStep and a[tail + 2] and b[tail + 2] and (to or t == 0) then
+		unit.x = ((1 - t) * a[tail + 1] + t * b[tail + 1] + 32768) * 0.5
+		unit.z = ((1 - t) * a[tail + 2] + t * b[tail + 2] + 32768) * 0.5
+		unit.y = getGroundHeight(unit.x, unit.z)
+		if not unit.anchor then
+			unit.y = math.max(0, unit.y)
+		end
+	end
 	unit.angle = (a[3] + t * ((b[3] - a[3] + 32768) % 65536 - 32768)) * 360 / 65536
 	unit.nx = ((1 - t) * a[4] + t * b[4]) / 32767
 	unit.nz = ((1 - t) * a[5] + t * b[5]) / 32767
@@ -2656,7 +2890,7 @@ function motion.at(slot, f)
 		local flights = tick and tick.flights and unpackPose(tick.flights, 1, -1) ---@type number[]?
 		slot.flights = flights
 		if flights then
-			for i = 1, #flights, 8 do
+			for i = 1, #flights, 10 do
 				slot.plane[flights[i]] = i - 1
 			end
 		end
@@ -2873,7 +3107,9 @@ local function createGroundShader()
 					float z = clip01 == 1 ? depth : depth * 2.0 - 1.0;
 					vec4 world = inverseVP * vec4(uv * 2.0 - 1.0, z, 1.0);
 					vec2 pos = (world.xz / world.w / 8.0 + 0.5) / vec2(textureSize(heights, 0));
-					color.rgb *= 1.0 - texture(heights, pos).g;
+					// Preserve indirect light in steep valleys already darkened by the map.
+					float luma=dot(color.rgb,vec3(0.2126,0.7152,0.0722));
+					color.rgb *= 1.0 - texture(heights, pos).g * mix(0.06,1.0,smoothstep(0.17,0.34,luma));
 				}
 			}
 		]],
@@ -3552,9 +3788,10 @@ local function collectUnits(state)
 	prepareIcons()
 	local tick = poseStore == state.store and sampleAt(frame - frame % detail.step(frame))
 	-- A sparse sample can predate a hit or completion that PIP already knows about.
-	local vitals, indices = detail.readVitals(detail.step(frame) == poseStep and tick, detail)
+	local vitals, indices = detail.readGroups(detail.step(frame) == poseStep and tick and tick.vitals, detail)
 	-- Match BuildETA using the preceding second, never progress from after the viewed frame.
-	local previous, prior = detail.readVitals(vitals and sampleAt(tick.frame - fps), detail.earlier)
+	local past = vitals and sampleAt(tick.frame - fps)
+	local previous, prior = detail.readGroups(past and past.vitals, detail.earlier)
 	local base = math.floor(frame / motion.step) * motion.step
 	local from, to
 	if poseStore == state.store then
@@ -3588,6 +3825,13 @@ local function collectUnits(state)
 			if def.canFly then
 				local altitude
 				altitude, a, b, n, other = motion.flight(id, defID, from, to, t)
+				if a and b and n and other then
+					local x0, z0, x1, z1 = a[n + 9], a[n + 10], b[other + 9], b[other + 10]
+					if x0 and z0 and x1 and z1 and x0 ~= -32768 and x1 ~= -32768 then
+						x = ((1 - t) * x0 + t * x1 + 16384) * 0.5
+						z = ((1 - t) * z0 + t * z1 + 16384) * 0.5
+					end
+				end
 				y = altitude or (math.max(0, y) + def.wantedHeight)
 			elseif def.floatOnWater then
 				y = math.max(0, y)
@@ -3733,12 +3977,35 @@ local function drawModels(count, shadows)
 	end
 end
 
+-- Height and radius from BAR's Orb Effects GL4. Phase follows rewind time.
+---@type table<string, [number, number]>
+motion.cores = {
+	corfus = { 51, 23 },
+	corhltfus = { 51, 23 },
+	legfus = { 10, 23 },
+	corafus = { 60, 32 },
+	armafus = { 60, 28 },
+	legafus = { 60, 36 },
+	corafust3 = { 120, 64 },
+	armafust3 = { 120, 56 },
+	legafust3 = { 120, 72 },
+}
+
 -- The open collector exposes its luminous hub. Read the recorded door
 -- rotation so a closed, damaged or unfinished collector does not glow.
 function motion.drawHubs(count)
 	for i = 1, count do
 		local unit = visibleUnits[i]
 		---@cast unit -nil
+		if unit.build >= 1 and unit.distanceSq < 3500 ^ 2 and (unit.emp or 0) >= 0 then
+			local name = UnitDefs[unit.defID].name ---@type string
+			local core = motion.cores[name] ---@type [number, number]?
+			if core then
+				local r, g, b = Spring.GetTeamColor(unit.team)
+				gl.Color(r, g, b, 1)
+				impact(unit.x, unit.y + core[1], unit.z, core[2] * 1.6, 25 + frame / fps + unit.seed * 6.28)
+			end
+		end
 		local model = unit.lists and models[unit.defID] or nil ---@type {fan: integer?, door: integer}?
 		if model and model.fan and unit.build >= 1 and unit.distanceSq < 2400 ^ 2 then
 			local door = unit.matrices[model.door]
@@ -3996,8 +4263,8 @@ local function drawScene(state, program)
 		gl.BeginEnd(GL.QUADS, drawEffects, state)
 		if poseStore == state.store then
 			gl.BeginEnd(GL.QUADS, drawNano, math.floor(frame / poseStep) * poseStep)
-			gl.BeginEnd(GL.QUADS, motion.drawHubs, count)
 		end
+		gl.BeginEnd(GL.QUADS, motion.drawHubs, count)
 		gl.MultiTexCoord(1, 0, 0, 0)
 		gl.Blending(GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA)
 		gl.Color(1, 1, 1, 1)

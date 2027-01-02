@@ -394,20 +394,149 @@ describe("3D Rewind", function()
 		assert.same({ 1, 3 }, state.deleted)
 	end)
 
+	it("refines nearby movement between PIP ticks and never interpolates into a reused ID", function()
+		for _, replaced in ipairs({ false, true }) do
+			local widget, state, graphics, env = setupAnimation()
+			env.UnitDefs[1].speed, env.UnitDefs[1].isBuilding = 60, false
+			env.Spring.GetUnitPosition = function()
+				assert.is_false(state.dead == true)
+				return state.time == 900 and 54.5 or 60.5, 0, 80
+			end
+			local pos = 0
+			graphics.Translate = function(x, _, z)
+				if z == 80 then
+					pos = x
+				end
+			end
+			widget:GameFrame(900)
+			state.time = 903
+			if replaced then
+				widget:UnitCreated(12)
+			end
+			widget:GameFrame(903)
+			state.dead = true
+			widget:MousePress(438, 48, 1)
+			widget:Update(0.05)
+			widget:DrawPreDecals()
+			assert.near(replaced and 54.5 or 57.5, pos, 0.01)
+			widget:MousePress(366, 48, 1)
+			widget:Update(0.05)
+			widget:DrawPreDecals()
+			assert.near(54.5, pos, 0.01)
+		end
+	end)
+
+	it("replays elevated projectiles with a sloping trail and rejects a recycled weapon ID", function()
+		local widget, state, graphics, env = setupAnimation()
+		local store = state.view.store
+		store.pF, store.pW = { [42000] = 899 }, { [42000] = 18 }
+		env.Spring.GetProjectileDefID = function(id)
+			assert.equal(42000, id)
+			return 18
+		end
+		env.Spring.GetProjectilePosition = function()
+			assert.is_false(state.dead == true)
+			return 100, state.time == 900 and 250 or 220, 100
+		end
+		env.Spring.GetProjectileVelocity = function()
+			return 5, -10, 0
+		end
+		local p = { id = 42000, weaponDefID = 18, x = 100, z = 100, dirX = 5, dirZ = 0, alpha = 1 }
+		state.view.projectiles, state.view.projectileCount = { p }, 1
+		local ys = {}
+		local color = {}
+		local reads = 0
+		env.WeaponDefs[18] = setmetatable({}, {
+			__index = function(_, key)
+				if key == "visuals" then
+					reads = reads + 1
+					return { colorR = 0.2, colorG = 0.6, colorB = 1, smokeTrail = true }
+				end
+			end,
+		})
+		graphics.Color = function(r, g, b)
+			if b == 1 and g == 0.6 then
+				color = { r, g, b }
+			end
+		end
+		graphics.Vertex = function(_, y, z)
+			if z == 100 then
+				ys[#ys + 1] = y
+			end
+		end
+		widget:GameFrame(900)
+		state.time = 903
+		widget:GameFrame(903)
+		state.dead = true
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.05)
+		widget:DrawPreDecals()
+		assert.equal(235, ys[2])
+		assert.same({ 0.2, 0.6, 1 }, color)
+		assert.is_true(ys[1] > ys[2])
+		widget:Update(0.01)
+		widget:DrawPreDecals()
+		assert.equal(1, reads)
+		ys = {}
+		p.weaponDefID = 19
+		widget:Update(0.05)
+		widget:DrawPreDecals()
+		assert.equal(16, ys[2])
+	end)
+
+	it("caps projectile sampling and discards fine paths when the viewed second is thinned", function()
+		local widget, state, graphics, env = setupAnimation()
+		local store = state.view.store
+		store.pF, store.pW = {}, {}
+		for id = 1, 180 do
+			store.pF[id], store.pW[id] = 900, 3
+		end
+		local first, reads, y = nil, 0, 0
+		env.Spring.GetProjectileDefID = function()
+			return 3
+		end
+		env.Spring.GetProjectilePosition = function(id)
+			first = first or id
+			reads = reads + 1
+			return 60, 230, 100
+		end
+		env.Spring.GetProjectileVelocity = function()
+			return 5, 0, 0
+		end
+		env.Spring.GetLuaMemUsage = function()
+			return 0, 0, 1320 * 1024
+		end
+		graphics.Vertex = function(_, height, z)
+			if z == 100 then
+				y = height
+			end
+		end
+		widget:GameFrame(900)
+		assert.equal(128, reads)
+		state.view.projectiles = { { id = first, weaponDefID = 3, x = 60, z = 100, dirX = 5, dirZ = 0, alpha = 1 } }
+		state.view.projectileCount = 1
+		widget:DrawPreDecals()
+		assert.equal(230, y)
+		store.pF = {}
+		widget:GameFrame(4500)
+		widget:DrawPreDecals()
+		assert.equal(16, y)
+	end)
+
 	it("replays aircraft height and bank without blending across a new lifetime", function()
 		for _, replaced in ipairs({ false, true }) do
 			local widget, state, graphics, env = setupAnimation()
 			local def = env.UnitDefs[1]
 			def.canFly, def.isBuilding, def.wantedHeight = true, false, 200
-			local height
+			local height, horizontal
 			graphics.Translate = function(x, y, z)
-				if x == 50 and z == 80 then
-					height = y
+				if z == 80 then
+					height, horizontal = y, x
 				end
 			end
 			env.Spring.GetUnitPosition = function()
 				assert.is_false(state.dead == true)
-				return 50, state.time == 900 and 12 or 112, 80
+				return state.time == 900 and 40 or 100, state.time == 900 and 12 or 112, 80
 			end
 			env.Spring.GetUnitDirection = function()
 				assert.is_false(state.dead == true)
@@ -427,6 +556,7 @@ describe("3D Rewind", function()
 			widget:Update(0.25)
 			widget:DrawPreDecals()
 			assert.equal(replaced and 12 or 62, height)
+			assert.equal(replaced and 40 or 70, horizontal)
 			assert.near(replaced and 1 or math.sqrt(0.5), state.matrix[1], 0.0001)
 			assert.near(replaced and 0 or math.sqrt(0.5), state.matrix[2], 0.0001)
 		end
@@ -1551,6 +1681,53 @@ describe("3D Rewind", function()
 		assert.same({}, drawn)
 	end)
 
+	it("draws recorded beam hits above ground and discards their glow on seek", function()
+		local widget, state, graphics, env = setupAnimation()
+		env.WeaponDefs[3] = { type = "BeamLaser", beamtime = 0.6, damageAreaOfEffect = 28 }
+		widget:VisibleExplosionBatch({ 140, 118, 120, 3, 12 }, 5)
+		state.dead = true
+		local endY = 0
+		graphics.Vertex = function(x, y, z)
+			if x == 140 and z == 120 then
+				endY = math.max(y, endY)
+			end
+		end
+		widget:DrawPreDecals()
+		assert.is_true(endY >= 118)
+		local beams = 0
+		graphics.MultiTexCoord = function(idx, dx, dy, dz, _)
+			if idx == 1 and dx == 90 and dz == 40 then
+				beams = beams + 1
+			end
+		end
+		widget:MousePress(438, 48, 1)
+		widget:Update(0.3)
+		widget:DrawPreDecals()
+		assert.is_true(beams > 0)
+		endY = 0
+		widget:MousePress(366, 48, 1)
+		widget:Update(1)
+		widget:DrawPreDecals()
+		assert.equal(0, endY)
+	end)
+
+	it("lights the fusion core only after construction", function()
+		local widget, state, graphics, env = setupAnimation()
+		env.UnitDefs[1].name = "corafus"
+		local lit = 0
+		graphics.Vertex = function(x, y, z)
+			if x == 50 and y == 60 and z == 80 then
+				lit = lit + 1
+			end
+		end
+		state.view.outBuild = { 0.8 }
+		widget:DrawPreDecals()
+		assert.equal(0, lit)
+		state.view.outBuild = { 1 }
+		widget:DrawPreDecals()
+		assert.equal(4, lit)
+	end)
+
 	it("uses recorded projectile positions even when no models are in view", function()
 		local recording = {
 			outCount = 0,
@@ -1889,6 +2066,13 @@ describe("3D Rewind", function()
 	it("reconstructs nano flight from the recorded emitter after seeking backwards", function()
 		local widget, state, gl, env = setupAnimation()
 		local emitted = {}
+		local large = false
+		local floatPacks = 0
+		local pack = env.VFS.PackF32
+		env.VFS.PackF32 = function(values)
+			floatPacks = floatPacks + 1
+			return pack(values)
+		end
 		env.UnitDefs[1].buildSpeed = 50
 		env.Spring.GetUnitIsBuilding = function()
 			assert.is_false(state.dead == true)
@@ -1901,10 +2085,10 @@ describe("3D Rewind", function()
 			return { 1 }
 		end
 		env.Spring.GetUnitPiecePosDir = function()
-			return 10, 20, 30
+			return large and 17600 or 10, 20, 30
 		end
 		env.Spring.GetUnitPosition = function()
-			return 50, 23, 80, 100, 20, 30
+			return 50, 23, 80, large and 17690 or 100, 20, 30
 		end
 		env.Spring.GetUnitTeam = function()
 			return 1
@@ -1918,6 +2102,7 @@ describe("3D Rewind", function()
 			end
 		end
 		widget:GameFrame(897)
+		assert.equal(0, floatPacks)
 		state.dead = true
 		widget:DrawPreDecals()
 		assert.equal(16, #emitted)
@@ -1931,5 +2116,15 @@ describe("3D Rewind", function()
 		widget:Update(1)
 		widget:DrawPreDecals()
 		assert.same(old, emitted)
+		-- An out-of-range endpoint must not wrap to the other side of the map.
+		state.dead, large, emitted = false, true, {}
+		widget:GameFrame(957)
+		assert.equal(1, floatPacks)
+		state.dead = true
+		widget:MousePress(438, 48, 1)
+		widget:Update(2)
+		widget:DrawPreDecals()
+		assert.equal(16, #emitted)
+		assert.is_true(emitted[1][1] > 17500)
 	end)
 end)
