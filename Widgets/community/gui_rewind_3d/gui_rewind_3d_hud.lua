@@ -14,7 +14,9 @@ function widget:GetInfo()
 end
 
 local rosterLog, store = {}, nil
-local list, awards = {}, {} ---@type table, table
+local list, awards, infoBar = {}, {}, {} ---@type table, table, table
+local fpsLog = {}
+local cachedRoster ---@type table?
 local renderer ---@type table?
 local failed ---@type boolean?
 local restorePanel, releasePanel ---@type function?,function?
@@ -33,13 +35,15 @@ end
 
 function api.close()
 	api.captureEdge = nil
+	cachedRoster = nil
 	discardRenderer()
 	if releasePanel then
 		releasePanel(list)
 		releasePanel(awards)
+		releasePanel(infoBar)
 	end
 	restorePanel, releasePanel, failed = nil, nil, nil
-	list, awards = {}, {}
+	list, awards, infoBar = {}, {}, {}
 end
 
 local function activeStore()
@@ -105,10 +109,50 @@ function widget:Update()
 	local f = Spring.GetGameFrame()
 	if source ~= store or f < lastFrame then
 		api.close()
-		store, rosterLog = source, {}
+		store, rosterLog, fpsLog = source, {}, {}
 		record()
 	end
 	lastFrame = f
+end
+
+-- BAR broadcasts each player's FPS about once every two seconds. Keep
+-- changes separate from the roster so they never rebuild the player list.
+function widget.FpsEvent(_, id, value)
+	if not store or store ~= activeStore() or type(value) ~= "number" then
+		return
+	end
+	local log = fpsLog[id] or {}
+	fpsLog[id] = log
+	value = math.max(0, math.min(99, math.floor(value)))
+	if log[#log] ~= value then
+		-- Cap the in-memory column at 4096 changes per player. Drop the
+		-- oldest quarter together to avoid shifting the array every event.
+		if #log >= 8192 then
+			local recent = {}
+			for i = 2049, #log do
+				recent[i - 2048] = log[i]
+			end
+			log, fpsLog[id] = recent, recent
+		end
+		log[#log + 1], log[#log + 2] = Spring.GetGameFrame(), value
+	end
+end
+
+local function fpsAt(id, frame)
+	local log = fpsLog[id]
+	if not log then
+		return
+	end
+	local low, high = 0, #log / 2
+	while low < high do
+		local i = math.ceil((low + high) / 2)
+		if log[2 * i - 1] <= frame then
+			low = i
+		else
+			high = i - 1
+		end
+	end
+	return log[low * 2]
 end
 
 local function noop() end
@@ -255,10 +299,11 @@ local function newRenderer(row, state, frame, live)
 	return current
 end
 
-local function updateList(row, state, frame, live)
+local function updateList(row, state, frame, live, rate)
 	if
 		not renderer
 		or renderer.row ~= row
+		or renderer.state ~= state
 		or renderer.team ~= Spring.GetLocalTeamID()
 		or renderer.live ~= live
 		or settingsChanged(renderer, live)
@@ -269,13 +314,34 @@ local function updateList(row, state, frame, live)
 	---@cast renderer -nil
 	renderer.state, renderer.frame = state, frame
 	local initial = not renderer.drawn
-	if initial or math.floor(frame) ~= math.floor(renderer.drawn) then
-		renderer.refresh(initial, initial or renderer.columns.income, true)
+	-- Rebuilding both dynamic list textures every draw is expensive.
+	-- Follow playback at 10 Hz, but always settle on the exact paused frame.
+	local interval = math.abs(rate) * Game.gameSpeed * 0.1
+	if initial or (frame ~= renderer.drawn and math.abs(frame - renderer.drawn) >= interval) then
+		local changed = false
+		if renderer.columns.cpuping and renderer.widget.FpsEvent then
+			renderer.fps = renderer.fps or {}
+			local recorded = frame <= Spring.GetGameFrame()
+			for _, id in ipairs(row.ids) do
+				local value
+				if row.fps then
+					value = row.fps[id]
+				elseif recorded then
+					value = fpsAt(id, frame)
+				end
+				if value ~= renderer.fps[id] then
+					renderer.widget:FpsEvent(id, value)
+					renderer.fps[id] = value
+					changed = true
+				end
+			end
+		end
+		renderer.refresh(initial, initial or changed or renderer.columns.income, true)
 		renderer.drawn = frame
 	end
 end
 
-function api.rosterAt(frame)
+local function recordedRoster(frame)
 	for i = #rosterLog, 1, -1 do
 		if rosterLog[i].frame <= frame then
 			return rosterLog[i]
@@ -283,10 +349,130 @@ function api.rosterAt(frame)
 	end
 end
 
-function api.prepare(state, frame, save, restore, release)
+-- Store only changing IDs, flags and FPS. Names, ranks and account
+-- metadata come from the replay itself. Negative IDs distinguish players.
+function api.snapshot(frame)
+	local row = recordedRoster(frame)
+	if not row or not store or store ~= activeStore() then
+		return
+	end
+	local data = {}
+	for id, team in pairs(row.teams) do
+		local i = #data
+		data[i + 1], data[i + 2], data[i + 3], data[i + 4] = id, team[2] or -1, team[3] and 1 or 0, 0
+	end
+	for _, id in ipairs(row.ids) do
+		local p = row.players[id]
+		local flags = (p[2] and 1 or 0) + (p[3] and 2 or 0)
+		local i = #data
+		data[i + 1], data[i + 2], data[i + 3], data[i + 4] = -id - 1, p[4] or -1, flags, fpsAt(id, frame) or -1
+	end
+	return data
+end
+
+function api.rosterAt(frame, state)
+	local row = recordedRoster(frame)
+	if row and frame <= Spring.GetGameFrame() then
+		return row
+	end
+	local disk = state and state.store and state.store.rewindCache
+	local data = disk and disk.roster and disk:roster()
+	if not data then
+		return row
+	end
+	if cachedRoster and cachedRoster.data == data then
+		return cachedRoster
+	end
+	local base = rosterLog[#rosterLog]
+	if not base then
+		return
+	end
+	-- Most ticks only change the FPS column. Keep the native renderer
+	-- and its textures until a team or player actually changes.
+	local previous = cachedRoster and cachedRoster.data
+	if previous and #previous == #data then
+		local same = true
+		for i = 1, #data, 4 do
+			if data[i] ~= previous[i] or data[i + 1] ~= previous[i + 1] or data[i + 2] ~= previous[i + 2] then
+				same = false
+				break
+			end
+		end
+		if same and cachedRoster then
+			for i = 1, #data, 4 do
+				if data[i] < 0 then
+					local value = data[i + 3]
+					cachedRoster.fps[-data[i] - 1] = value >= 0 and value or nil
+				end
+			end
+			cachedRoster.data = data
+			return cachedRoster
+		end
+	end
+	local result = { data = data, teams = {}, players = {}, ids = {}, fps = {} }
+	for i = 1, #data, 4 do
+		local key, owner, flags, fps = data[i], data[i + 1], data[i + 2], data[i + 3]
+		if key >= 0 then
+			local team = base.teams[key]
+			if team then
+				result.teams[key] = { key, owner, flags == 1, unpack(team, 4, 7) }
+			end
+		else
+			local id = -key - 1
+			local p, team = base.players[id], base.teams[owner]
+			if p and team then
+				result.ids[#result.ids + 1] = id
+				result.players[id] = { p[1], flags % 2 == 1, flags >= 2, owner, team[6], unpack(p, 6, 12) }
+				result.fps[id] = fps >= 0 and fps or nil
+			end
+		end
+	end
+	cachedRoster = result
+	return result
+end
+
+-- Game Info sits above the music controls and reads the simulation clock
+-- independently of AdvPlayersList. Keep FPS and wall time local to this viewer.
+local function prepareClock(frame, rate, save)
+	infoBar.saved = false
+	local display = WG.displayinfo
+	local area = display and display.GetPosition and display.GetPosition()
+	if not (area and area[5] and WG.fonts and WG.FlowUI and WG.FlowUI.Draw) then
+		return
+	end
+	if save(infoBar, area[2], area[3], area[4] - area[2], area[1] - area[3]) then
+		infoBar.scale, infoBar.seconds, infoBar.rate = area[5], math.floor(frame / Game.gameSpeed), rate
+	end
+end
+
+---@param panel table
+local function drawClock(panel)
+	local x, y, scale = panel.x, panel.y, panel.scale
+	WG.FlowUI.Draw.Element(x, y, x + panel.w, y + panel.h, 1, 0, 0, 1, 1, 1, 0, 1)
+	local _, height = Spring.GetViewGeometry()
+	local size = 11 * scale * math.max(1, math.min(1.15, 1 + (1 - height / 1200) * 0.4))
+	local seconds = panel.seconds
+	local text = string.format(
+		"%d:%02d    x%.2f    fps %d    %s",
+		math.floor(seconds / 60),
+		seconds % 60,
+		panel.rate,
+		Spring.GetFPS(),
+		os.date("%H:%M")
+	)
+	local font = WG.fonts.getFont()
+	font:Begin(true)
+	font:SetOutlineColor(0.15, 0.15, 0.15, 0.8)
+	font:Print("\255\245\245\245" .. text, x + 10 * scale, y + 0.48 * panel.h - 0.35 * size, size, "no")
+	font:End()
+	gl.Color(1, 1, 1, 1)
+end
+
+function api.prepare(state, frame, save, restore, release, rate)
 	restorePanel, releasePanel = restore, release
 	awards.saved, list.saved = false, false
 	awards.block, list.block = false, false
+	prepareClock(frame, rate or 0, save)
 	local results = WG.awards
 	if results then
 		local w, h = Spring.GetViewGeometry()
@@ -301,16 +487,26 @@ function api.prepare(state, frame, save, restore, release)
 		save(awards, left, y, pw, ph + bottom - y)
 	end
 	local live = WG.advplayerlist_api
-	if failed or not live or not live.GetPosition or not state.ResourcesAt or store ~= state.store then
+	-- Long jumps use a private PIP view. Read resources from that view
+	-- while keeping the roster tied to this full-vision session.
+	if
+		failed
+		or not live
+		or not live.GetPosition
+		or not state.ResourcesAt
+		or not store
+		or store ~= activeStore()
+		or (store ~= state.store and not (state.store and state.store.rewindCache))
+	then
 		discardRenderer()
 		return
 	end
-	local row = api.rosterAt(frame)
+	local row = api.rosterAt(frame, state)
 	if not row then
 		discardRenderer()
 		return
 	end
-	local ok, err = pcall(updateList, row, state, frame, live)
+	local ok, err = pcall(updateList, row, state, frame, live, rate or 0)
 	if not ok then
 		Spring.Echo("3D Rewind HUD", err)
 		failed = true
@@ -321,6 +517,9 @@ function api.prepare(state, frame, save, restore, release)
 	local pos, shown = renderer.livePosition(), renderer.historicalPosition()
 	if pos and pos[4] and shown and shown[4] then
 		local x, y = math.max(0, math.min(pos[2], shown[2])), math.max(0, math.min(pos[3], shown[3]))
+		-- AdvPlayersList draws live map-ping arrows outside its background.
+		list.left = x
+		x = math.max(0, x - math.ceil(34 * (pos[5] or 1)))
 		list.saved = save(list, x, y, math.max(pos[4], shown[4]) - x, math.max(pos[1], shown[1]) - y)
 		-- Music and game info sit directly on top of the player list.
 		if list.saved and live.GetPosition == renderer.livePosition then
@@ -343,6 +542,9 @@ function widget:DrawScreen()
 		return
 	end
 	cover(awards, restorePanel)
+	if cover(infoBar, restorePanel) then
+		drawClock(infoBar)
+	end
 	if renderer and cover(list, restorePanel) then
 		renderer.widget:DrawScreen()
 	end
@@ -356,7 +558,7 @@ function widget:MousePress(x, y, button)
 	if button ~= 1 then
 		return false
 	end
-	if inside(list, x, y) then
+	if inside(list, x, y) and x >= list.left then
 		return true
 	end
 	if inside(awards, x, y) then

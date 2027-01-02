@@ -990,6 +990,7 @@ describe("3D Rewind", function()
 
 	it("replays the roster before resignation with the user's columns and protects hidden award buttons", function()
 		local f, resigned, full, showIncome = 10, false, true, true
+		local fps, clock, refreshes = {}, "", 0
 		local settings = { m_active_Table = {}, customScale = 1, absoluteResbarValues = false, alwaysHideSpecs = false }
 		local snapshot = {} ---@type table
 		local function livePosition()
@@ -998,7 +999,7 @@ describe("3D Rewind", function()
 		local live = {
 			GetPosition = livePosition,
 			GetModuleActive = function(i)
-				return i == 10 or i == 11 and showIncome
+				return i == 9 or i == 10 or i == 11 and showIncome
 			end,
 			GetScale = function()
 				return 1.2
@@ -1058,8 +1059,13 @@ describe("3D Rewind", function()
 						}
 					end
 					private.widget.Shutdown = noop
+					private.widget.FpsEvent = function(_, id, value)
+						fps[id] = value
+					end
 					private.CreateMainList, private.SortList, private.SetModulesPositionX = noop, noop, noop
-					private.doCreateLists = noop
+					private.doCreateLists = function()
+						refreshes = refreshes + 1
+					end
 					private.widget.DrawScreen = function()
 						local sp = private.Spring
 						snapshot = {
@@ -1090,20 +1096,33 @@ describe("3D Rewind", function()
 				return r
 			end,
 		}
-		local function render(at)
+		local function render(at, rate)
 			snapshot = {}
 			env.WG.rewind3dOverlay.prepare(state, at, function(panel, x, y, w, h)
 				panel.x, panel.y, panel.w, panel.h, panel.saved = x, y, w, h, true
 				return true
-			end, noop, noop)
+			end, noop, noop, rate)
 			overlay:DrawScreen()
 		end
+		local hud = env.WG.rewind3dOverlay
+		overlay:FpsEvent(6, 68)
+		f = 25
+		overlay:FpsEvent(6, 43)
 		f, resigned = 40, true
 		overlay:TeamDied(2)
+		local ahead = hud.snapshot(40)
 		assert.is_false(env.WG.rewind3dOverlay.rosterAt(39).players[6][3])
 		assert.is_true(env.WG.rewind3dOverlay.rosterAt(40).players[6][3])
 		render(39)
 		assert.same({ players = { 6 }, dead = false, metal = 41, energy = 78, conversion = 0.65 }, snapshot)
+		assert.equal(43, fps[6])
+		render(16)
+		assert.equal(68, fps[6])
+		local count = refreshes
+		render(17, 1)
+		assert.equal(count, refreshes)
+		render(17, 0)
+		assert.equal(count + 1, refreshes)
 		assert.is_true(settings.m_active_Table.resources and settings.m_active_Table.income)
 		assert.is_true(settings.absoluteResbarValues and settings.alwaysHideSpecs)
 		assert.equal(1.2, settings.customScale)
@@ -1118,6 +1137,27 @@ describe("3D Rewind", function()
 		assert.equal(0, snapshot.metal)
 		render(15)
 		assert.equal(17, snapshot.metal)
+		-- Long seeks use a separate, read-only PIP store for the same replay.
+		local disk = {
+			store = { rewindCache = {} },
+			ResourcesAt = function(_, team, at, r)
+				r[1], r[6], r[11] = at + team + 100, at * team, 0.3
+				return r
+			end,
+		}
+		local memory = state
+		state = disk
+		render(15)
+		assert.same({ players = { 6 }, dead = false, metal = 117, energy = 30, conversion = 0.3 }, snapshot)
+		render(40)
+		assert.is_true(snapshot.dead)
+		assert.same({}, snapshot.players)
+		state = { store = {}, ResourcesAt = disk.ResourcesAt }
+		render(15)
+		assert.same({}, snapshot)
+		state = memory
+		render(15)
+		assert.equal(17, snapshot.metal)
 		full = false
 		overlay:Update(0)
 		assert.equal(livePosition, live.GetPosition)
@@ -1126,6 +1166,42 @@ describe("3D Rewind", function()
 		overlay:Update(0)
 		render(15)
 		assert.same({}, snapshot)
+		-- A reopened replay can show a cached resignation before the
+		-- background simulation has observed it.
+		f, resigned = 10, false
+		overlay:Update(0)
+		state = disk
+		disk.store.rewindCache.roster = function()
+			return ahead
+		end
+		env.WG.displayinfo = {
+			GetPosition = function()
+				return { 192, 1000, 170, 1200, 1 }
+			end,
+		}
+		env.WG.FlowUI = { Draw = { Element = noop } }
+		env.WG.fonts = {
+			getFont = function()
+				return {
+					Begin = noop,
+					End = noop,
+					SetOutlineColor = noop,
+					Print = function(_, value)
+						clock = value
+					end,
+				}
+			end,
+		}
+		env.Spring.GetFPS = function()
+			return 60
+		end
+		env.gl = { Color = noop }
+		render(6000)
+		assert.matches("3:20    x0.00", clock, 1, true)
+		assert.is_true(snapshot.dead)
+		assert.equal(43, fps[6])
+		assert.same({}, snapshot.players)
+		assert.is_false(hud.rosterAt(10).players[6][3])
 		overlay:Shutdown()
 		assert.is_nil(env.WG.rewind3dOverlay)
 	end)

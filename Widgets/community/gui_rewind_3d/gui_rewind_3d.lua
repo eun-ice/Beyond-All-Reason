@@ -7,7 +7,7 @@ function widget:GetInfo()
 		replaces = "Replay Rewind 3D",
 		desc = "Review PIP history in 3D while spectating or watching replays",
 		author = "eun-ice",
-		version = "0.23.0",
+		version = "0.23.1",
 		license = "GNU GPL, v2 or later",
 		-- Draw calls run back to front. Capture before Decals GL4 (999) and present before the HUD.
 		layer = 1000002,
@@ -2884,6 +2884,10 @@ function detail.openCache()
 end
 
 detail.source = {
+	roster = function(f)
+		local overlay = WG.rewind3dOverlay ---@type table?
+		return overlay and overlay.snapshot and overlay.snapshot(f)
+	end,
 	sample = function(f)
 		local t = samples[(f / poseStep) % poseSlots] ---@type table?
 		if t and t.frame == f then
@@ -4377,7 +4381,7 @@ do
 			return
 		end
 		local overlay = WG.rewind3dOverlay ---@type table?
-		local row = overlay and overlay.rosterAt and overlay.rosterAt(frame)
+		local row = overlay and overlay.rosterAt and overlay.rosterAt(frame, view)
 		local cx, cy, cz = Spring.GetCameraPosition()
 		font:Begin()
 		for i = 1, detail.commanderCount do
@@ -5717,7 +5721,7 @@ local function prepareHud(state)
 	end
 	local overlay = WG.rewind3dOverlay ---@type table?
 	if overlay and overlay.prepare then
-		overlay.prepare(state, frame, savePanel, restorePanel, releasePanel)
+		overlay.prepare(state, frame, savePanel, restorePanel, releasePanel, rate)
 	end
 	local panel = panels.stats
 	panel.saved = false

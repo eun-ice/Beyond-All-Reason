@@ -55,12 +55,23 @@ describe("3D Rewind replay cache", function()
 			end,
 			stats = function() end,
 			anchors = { [7] = 8192 },
+			roster = function(f)
+				assert.equal(30, f)
+				return { 1, 6, 1, 0, -7, 1, 3, 65 }
+			end,
 		})
 		local block = cache.unpackDetail(data, 28, 30)
 		assert.same(sample, block.samples[30])
+		assert.same({ 1, 6, 1, 0, -7, 1, 3, 65 }, block.roster)
 		assert.equal("fly", block.motion[30].flights)
 		assert.equal(8192, block.anchors[7])
 		assert.equal(-3, block.events[29][1])
+	end)
+	it("still opens detail blocks from before player list recording", function()
+		local cache = library()
+		local function none() end
+		local block = cache.packDetail(1, 1, { anchors = {}, event = none })
+		assert.is_nil(cache.unpackDetail(block, 1, 1).roster)
 	end)
 	it("rejects incomplete binary records before decoding them", function()
 		local cache = library()

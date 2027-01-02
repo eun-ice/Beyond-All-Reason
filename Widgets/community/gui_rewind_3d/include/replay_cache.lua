@@ -54,9 +54,14 @@ local function reader(data)
 		assert(pos <= #data + 1, "short field")
 		return data:sub(start, pos - 1)
 	end
-	return get, integer, function()
-		assert(pos == #data + 1, "trailing bytes")
-	end
+	return get,
+		integer,
+		function()
+			assert(pos == #data + 1, "trailing bytes")
+		end,
+		function()
+			return pos <= #data
+		end
 end
 
 function Cache.packStreams(t)
@@ -148,13 +153,19 @@ function Cache.packDetail(first, last, source)
 			end
 		end
 	end
+	-- Optional numeric snapshot at the tick boundary. Older blocks end
+	-- after the samples, so an existing cache can still be extended.
+	local roster = source.roster and source.roster(last)
+	if roster then
+		floats(buf, roster)
+	end
 	local data = table.concat(buf)
 	assert(#data <= limit)
 	return assert(VFS.ZlibCompress(data))
 end
 
 function Cache.unpackDetail(data, first, last)
-	local get, integer, finish = reader(VFS.ZlibDecompress(data))
+	local get, integer, finish, more = reader(VFS.ZlibDecompress(data))
 	local out = { samples = {}, motion = {}, events = {}, stats = {}, anchors = {} }
 	local anchors = values(get, 2)
 	for i = 1, #anchors, 2 do
@@ -206,8 +217,17 @@ function Cache.unpackDetail(data, first, last)
 			end
 		end
 	end
+	if more() then
+		out.roster = values(get, 4)
+		assert(#out.roster <= 4096)
+	end
 	finish()
 	return out
+end
+
+function Cache:roster()
+	local block = self.blocks[self.selected]
+	return block and block.roster
 end
 
 -- The launcher provides a private working copy. A footer makes an
